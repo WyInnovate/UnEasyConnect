@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=UnEasyConnect
+Comment=EasyConnect、aTrust 和 TopSAP 多 VPN 客户端
+Exec=/usr/bin/UnEasyConnect
+Icon=io.github.nemoalex.uneasyconnect
+Terminal=false
+Categories=Network;
+Keywords=VPN;SOCKS5;EasyConnect;aTrust;TopSAP;
+StartupNotify=true
+StartupWMClass=io.github.nemoalex.uneasyconnect
