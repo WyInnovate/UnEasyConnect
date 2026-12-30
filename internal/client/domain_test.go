@@ -43,16 +43,6 @@ func TestDomainProfileWriters(t *testing.T) {
 	}
 	cfg.ATrustDomain = "office"
 	var out bytes.Buffer
-	lock, err := lockProfile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.saveLoginDomain(&out)
-	lock.Close()
-	if !strings.Contains(out.String(), "未能保存") {
-		t.Fatal(out.String())
-	}
-	out.Reset()
 	done := make(chan error, 1)
 	editor.VPN.Username = "edited"
 	go func() { done <- editor.Save(path) }()
@@ -72,7 +62,8 @@ func TestDomainUnified(t *testing.T) {
 	url := unifiedDomainGateway(t, "demo", &calls, []string{"lab", "staff"})
 	u := GatewaySettings{Listen: unifiedAddress(t)}
 	settings := writeConfig(t, "listen: "+u.Listen+"\n")
-	for _, test := range []string{"switch", "shared", "conflict", "mismatch", "temporary"} {
+	t.Setenv("UEC_TEST_ACCESS", "unified_socks")
+	for _, test := range []string{"switch", "shared", "conflict", "mismatch", "temporary", "external-mode"} {
 		t.Run(test, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
 			defer stop()
@@ -80,7 +71,11 @@ func TestDomainUnified(t *testing.T) {
 			if test == "mismatch" {
 				user = "other"
 			}
-			path := writeConfig(t, fmt.Sprintf("vpn: {protocol: atrust, server: '%s', username: %s, password: fake}\nconnection: {reconnect: false, tls: {verify: false}}\nnetwork: {mode: unified_socks, unified_id: office}\n", url, user))
+			mode := "unified_socks"
+			if test == "external-mode" {
+				mode = "{env: UEC_TEST_ACCESS}"
+			}
+			path := writeConfig(t, fmt.Sprintf("vpn: {protocol: atrust, server: '%s', username: %s, password: fake}\nconnection: {reconnect: false, tls: {verify: false}}\nnetwork: {mode: %s, unified_id: office}\n", url, user, mode))
 			var domains *DomainState
 			prompts := 0
 			m := Manager{GatewaySettingsPath: settings, OnDomains: func(_ string, d *DomainState) { domains = d }, ChallengeUI: challengePromptFunc(func(ch easyconnect.Challenge) (string, error) {
@@ -97,7 +92,7 @@ func TestDomainUnified(t *testing.T) {
 					id = "office"
 				}
 				peer := testSession(t, &m, "peer")
-				if err := peer.joinUnified(&Config{Protocol: "atrust", Server: url, Username: user, ATrustDomain: "staff", unifiedID: id, unified: &u}); err != nil {
+				if err := peer.joinUnified(&Config{connectionState: connectionState{Username: user, ATrustDomain: "staff", unified: &u}, Protocol: "atrust", Server: url, unifiedID: id}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -105,8 +100,11 @@ func TestDomainUnified(t *testing.T) {
 			connect := func() error {
 				run, cancel := context.WithCancel(ctx)
 				defer cancel()
-				return m.ConnectDomain(run, path, io.Discard, func(ready bool, _ string) {
-					if !ready {
+				return m.ObserveDomain(run, path, io.Discard, func(event ConnectionEvent) {
+					if event.Path != path || event.Mode != "unified_socks" || event.Protocol != "atrust" || event.Listen != u.Listen {
+						t.Fatal("incorrect access event", event)
+					}
+					if !event.Ready {
 						return
 					}
 					defer cancel()

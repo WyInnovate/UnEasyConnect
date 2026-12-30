@@ -9,7 +9,8 @@ import (
 	"sync"
 
 	"github.com/xtaci/smux"
-	"uneasyconnect/internal/easyconnect"
+
+	"uneasyconnect/internal/protocol"
 	"uneasyconnect/internal/systemtun"
 )
 
@@ -41,7 +42,7 @@ func serve(conn net.Conn, open systemtun.Backend) error {
 }
 
 func validatePlan(req request) (systemtun.Plan, error) {
-	if req.Op != "open" || req.Plan == nil || !easyconnect.ValidHostIP(req.IP) {
+	if req.Op != "open" || req.Plan == nil || !protocol.ValidHostIP(req.IP) {
 		return systemtun.Plan{}, errors.New("invalid TUN setup")
 	}
 	p := *req.Plan
@@ -52,8 +53,11 @@ func validatePlan(req request) (systemtun.Plan, error) {
 		}
 	}
 	for _, name := range req.Mappings {
+		if name == "." {
+			continue
+		}
 		name = strings.TrimPrefix(name, ".")
-		if normalized, err := easyconnect.NormalizeHost(name); err != nil || normalized != name {
+		if normalized, err := protocol.NormalizeHost(name); err != nil || normalized != name {
 			return p, errors.New("invalid TUN mapping hostname")
 		}
 	}
@@ -61,7 +65,7 @@ func validatePlan(req request) (systemtun.Plan, error) {
 	return systemtun.Normalize(p)
 }
 func allowedRoute(ip, self netip.Addr, p systemtun.Plan) bool {
-	if !easyconnect.ValidHostIP(ip) || ip == self || slices.Contains(p.Exclude, ip) {
+	if !protocol.ValidHostIP(ip) || ip == self || slices.Contains(p.Exclude, ip) {
 		return false
 	}
 	for _, b := range p.Bypass {
@@ -136,12 +140,33 @@ func serveLink(ctrl net.Conn, data *packets, open systemtun.Backend) {
 			return
 		}
 		var opErr error
+		var reply response
 		switch r.Op {
 		case "failure":
 			select {
 			case opErr = <-failure:
 			default:
 			}
+		case "update":
+			updater, ok := link.(systemtun.UpdatableLink)
+			if !ok || r.Plan == nil || len(r.Plan.DNS) > 0 || len(p.DNS) > 0 || unmap != nil && !slices.Equal(p.Mappings, r.Mappings) {
+				opErr = errors.New("invalid shared TUN update")
+				break
+			}
+			var events systemtun.RouteEvents
+			r.Plan.Report = events.Record
+			next, e := validatePlan(request{Op: "open", IP: init.IP, Plan: r.Plan, Mappings: r.Mappings})
+			if e == nil {
+				e = updater.Update(next)
+			}
+			reply.Events = events.Events
+			if e == nil {
+				p, report = next, events
+				if events.Err != nil {
+					return
+				}
+			}
+			opErr = e
 		case "route":
 			if report.Skipped[r.IP] || !allowedRoute(r.IP, init.IP, p) {
 				opErr = errors.New("invalid dynamic TUN route")
@@ -150,6 +175,15 @@ func serveLink(ctrl net.Conn, data *packets, open systemtun.Backend) {
 			opErr = link.AddRoute(r.IP)
 			if opErr == nil {
 				data.dynamic.Store(r.IP, true)
+			}
+		case "unroute":
+			if _, ok := data.dynamic.Load(r.IP); !ok {
+				opErr = errors.New("invalid dynamic TUN route")
+				break
+			}
+			opErr = link.RemoveRoute(r.IP)
+			if opErr == nil {
+				data.dynamic.Delete(r.IP)
 			}
 		case "map":
 			if unmap != nil || len(p.Mappings) == 0 || !r.Resolver.Addr().Is4() || !r.Resolver.Addr().IsLoopback() || r.Resolver.Port() == 0 {
@@ -168,10 +202,12 @@ func serveLink(ctrl net.Conn, data *packets, open systemtun.Backend) {
 		default:
 			return
 		}
-		var reply response
 		if opErr != nil {
 			reply.Error = opErr.Error()
 			errors.As(opErr, &reply.Setup)
+			var rollback *systemtun.RouteRollbackError
+			reply.RollbackFailed = errors.As(opErr, &rollback)
+			reply.NotOwned = errors.Is(opErr, systemtun.ErrRouteNotOwned)
 		}
 		if send(ctrl, reply) != nil || r.Op == "close" {
 			return

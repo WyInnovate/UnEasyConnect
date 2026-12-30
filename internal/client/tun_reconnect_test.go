@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"uneasyconnect/internal/easyconnect"
+	"uneasyconnect/internal/protocol"
 	"uneasyconnect/internal/systemtun"
 )
 
@@ -44,7 +45,7 @@ func TestTUNReconnectRefreshesNetworkAndCleansBeforeLogin(t *testing.T) {
 				events = append(events, "routes+dns installed")
 				return tunRuntimeSession{name: "fake", close: func() error { events = append(events, "routes+dns removed"); return nil }}, nil
 			},
-			hosts: func(ctx context.Context, client vpnClient, tunnel *easyconnect.Tunnel, name string, plan systemtun.Plan, manual map[string][]netip.Addr) (func() error, <-chan error, error) {
+			hosts: func(ctx context.Context, client vpnClient, tunnel *protocol.Tunnel, name string, plan systemtun.Plan, manual map[string][]netip.Addr) (func() error, <-chan error, error) {
 				hosts, _, err := prepareTUNHosts(plan, tunnel.IP, c.resources.Hosts, manual)
 				if err != nil {
 					t.Fatal(err)
@@ -59,7 +60,7 @@ func TestTUNReconnectRefreshesNetworkAndCleansBeforeLogin(t *testing.T) {
 				})
 			}, keepalive: keepaliveTimer{ticks: ticks, request: c.KeepAlive},
 		}
-		return runTUNRuntime(ctx, c, &easyconnect.Tunnel{IP: ip}, p, nil, io.Discard, func() {
+		return runTUNRuntime(ctx, c, &protocol.Tunnel{IP: ip}, p, nil, io.Discard, func() {
 			ready()
 			if generation == 1 {
 				ticks <- time.Now()
@@ -97,14 +98,14 @@ func TestTUNCleanupOnSetupFailureAndCleanupFailureStopsReconnect(t *testing.T) {
 				open: func(netip.Addr, systemtun.PacketTunnel, systemtun.Plan) (tunRuntimeSession, error) {
 					return tunRuntimeSession{name: "fake", close: func() error { closed++; return failure }}, nil
 				},
-				hosts: func(context.Context, vpnClient, *easyconnect.Tunnel, string, systemtun.Plan, map[string][]netip.Addr) (func() error, <-chan error, error) {
+				hosts: func(context.Context, vpnClient, *protocol.Tunnel, string, systemtun.Plan, map[string][]netip.Addr) (func() error, <-chan error, error) {
 					if setupFailure {
 						return nil, nil, io.EOF
 					}
 					return func() error { return nil }, nil, nil
 				}, keepalive: keepaliveTimer{ticks: ticks, request: c.KeepAlive},
 			}
-			return runTUNRuntime(ctx, c, &easyconnect.Tunnel{}, systemtun.Plan{}, nil, io.Discard, ready, runtime)
+			return runTUNRuntime(ctx, c, &protocol.Tunnel{}, systemtun.Plan{}, nil, io.Discard, ready, runtime)
 		}, func(context.Context, time.Duration) error { t.Fatal("retried after failed cleanup"); return nil }, time.Now)
 		if calls != 1 || closed != 1 || !errors.Is(err, failure) {
 			t.Fatalf("calls=%d closes=%d err=%v", calls, closed, err)
@@ -185,7 +186,7 @@ func TestTUNDomainRoutesRespectUserExclusions(t *testing.T) {
 		added = append(added, addr)
 		return nil
 	}}
-	learn := runtime.domainRouteHandler(t.Context(), "fake", p)
+	learn := runtime.domainRouteHandler(t.Context(), "fake", p, make(learnedRoutes))
 	for _, addr := range []netip.Addr{ip("10.0.0.8"), ip("10.0.0.9"), ip("10.0.0.17"), ip("10.0.0.42"), ip("10.0.0.65")} {
 		if p.Contains(addr) {
 			t.Errorf("initial routes include bypassed address %s", addr)
@@ -208,7 +209,7 @@ func TestTUNDomainRoutesRespectUserExclusions(t *testing.T) {
 }
 
 func TestCustomGlobalConfig(t *testing.T) {
-	cfg, err := loadConfig(writeConfig(t, minimalConfig+"  tun_routes:\n    mode: manual\n    include: [0.0.0.0/0]\n    exclude: [192.168.0.0/16, 10.0.0.8]\n"))
+	cfg, err := loadConfig(writeConfig(t, minimalConfig+"  routes:\n    mode: manual\n    include: [0.0.0.0/0]\n    exclude: [192.168.0.0/16, 10.0.0.8]\n"))
 	if err != nil || cfg.Routes != "0.0.0.0/0" || cfg.Exclude != "192.168.0.0/16,10.0.0.8" {
 		t.Fatal(err, cfg.Routes, cfg.Exclude)
 	}

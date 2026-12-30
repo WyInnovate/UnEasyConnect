@@ -12,12 +12,30 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
+
 	"uneasyconnect/internal/client"
+	"uneasyconnect/internal/config"
 )
 
 func box(class string, nodes ...core.Node) core.View { return core.View{Class: class, Children: nodes} }
 
 func text(s, class string) core.Text { return core.Text{Content: s, Class: class} }
+
+func textColor(color func() core.Color) func() core.Style {
+	return func() core.Style { return core.Style{Color: color()} }
+}
+
+func fillColor(color func() core.Color) func() core.Style {
+	return func() core.Style { return core.Style{Background: color()} }
+}
+
+func tintedIcon(svg func() *core.SVG, size core.Points, tint func() core.Color) core.Icon {
+	return core.Icon{SVG: svg(), Style: core.Style{Width: core.Pt(size), Height: core.Pt(size)}, StyleFunc: textColor(tint)}
+}
+
+func styledText(content string, size core.Points, weight core.FontWeight, tint func() core.Color) core.Text {
+	return core.Text{Content: content, Style: core.Style{FontSize: size, FontWeight: weight}, StyleFunc: textColor(tint)}
+}
 
 func button(label string, primary bool, disabled func() bool, click func()) core.Node {
 	variant := ui.ButtonSecondary
@@ -111,14 +129,14 @@ func inputControl(cx *core.Scope, in base.Input, width core.Length, disabled fun
 					return core.Style{
 						Hover:        &core.Style{Background: colors.Hover()},
 						Active:       &core.Style{Background: colors.Pressed()},
-						FocusVisible: ui.FocusRing(cx, 1),
+						FocusVisible: ui.FocusRing(1),
 					}
 				},
 				Children: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
 					if revealed.Get() {
-						return ui.Icon(lucide.EyeOff, 13.5, colors.Muted)
+						return tintedIcon(lucide.EyeOff, 13.5, colors.Muted)
 					}
-					return ui.Icon(lucide.Eye, 13.5, colors.Muted)
+					return tintedIcon(lucide.Eye, 13.5, colors.Muted)
 				})},
 			},
 		}
@@ -130,7 +148,7 @@ func inputControl(cx *core.Scope, in base.Input, width core.Length, disabled fun
 		children = append(children,
 			core.View{
 				Style:     core.Style{Width: core.Pt(1), Height: core.Pct(100), FlexShrink: core.NoShrink},
-				StyleFunc: ui.Filled(colors.Line),
+				StyleFunc: fillColor(colors.Line),
 			},
 			trailing)
 	}
@@ -218,7 +236,7 @@ func inputAddonButton(cx *core.Scope, label, testID, tip string, disabled func()
 			return core.Style{
 				Hover:        &core.Style{Background: colors.Hover()},
 				Active:       &core.Style{Background: colors.Pressed()},
-				FocusVisible: ui.FocusRing(cx, 2),
+				FocusVisible: ui.FocusRing(2),
 			}
 		},
 		Children: []core.Node{content},
@@ -246,7 +264,7 @@ func disclosureRow(cx *core.Scope, title string, open *core.Signal[bool]) core.N
 			}
 			return core.Style{}
 		},
-		Children: []core.Node{ui.Icon(lucide.ChevronRight, 14, colors.Muted)},
+		Children: []core.Node{tintedIcon(lucide.ChevronRight, 14, colors.Muted)},
 	}
 	return base.Button{
 		Label: title, Expanded: open.Get,
@@ -260,7 +278,7 @@ func disclosureRow(cx *core.Scope, title string, open *core.Signal[bool]) core.N
 				Color:        colors.Text(),
 				Hover:        &core.Style{Background: colors.Hover()},
 				Active:       &core.Style{Background: colors.Pressed()},
-				FocusVisible: ui.FocusRing(cx, 2),
+				FocusVisible: ui.FocusRing(2),
 			}
 		},
 		Children: []core.Node{
@@ -298,7 +316,7 @@ func (c *controller) fileButton(cx *core.Scope, label, title, defaultDir string,
 			}
 			onPick(files[0].Path)
 		})
-	}, ui.Icon(lucide.FolderOpen, 14, colors.Muted))
+	}, tintedIcon(lucide.FolderOpen, 14, colors.Muted))
 }
 
 func (c *controller) fileField(cx *core.Scope, label, title, defaultDir string, value *string, hint string, disabled func() bool) ui.FormRow {
@@ -572,7 +590,7 @@ func (c *controller) gatewayAdvanced(cx *core.Scope) []core.Node {
 	v := &c.file.VPN
 	form := section()
 	tls := &c.file.Connection.TLS
-	ignored := core.NewSignal(cx, !c.verificationRequired() && tls.Verify != nil && !*tls.Verify)
+	ignored := core.NewSignal(cx, !c.external("connection.tls.verify") && !c.verificationRequired() && tls.Verify != nil && !*tls.Verify)
 	ignoreErrors := ignored.Get
 	pins := c.list("网关证书指纹")
 	pins.disabled = func() bool { return c.locked() || ignoreErrors() }
@@ -706,7 +724,7 @@ func (c *controller) gatewayAdvanced(cx *core.Scope) []core.Node {
 	return form.Children
 }
 
-func (c *controller) ensureSocksListen() bool {
+func (c *editorState) ensureSocksListen() bool {
 	n := &c.file.Network
 	if n.Mode != "socks" || n.SocksListen != "" || c.external("network.socks_listen") {
 		return false
@@ -715,10 +733,10 @@ func (c *controller) ensureSocksListen() bool {
 	return true
 }
 
-func accessModes(protocol string) []string {
+func accessModes(unified bool) []string {
 	modes := []string{"socks", "独立 SOCKS5"}
-	if protocol != "topsec" {
-		modes = append(modes, "unified_socks", "统一 SOCKS5 网关")
+	if unified {
+		modes = append(modes, "unified_socks", "统一 SOCKS5")
 	}
 	return append(modes, "tun", "系统 TUN")
 }
@@ -727,10 +745,7 @@ func (c *controller) editor(cx *core.Scope) []ui.FormSection {
 	n := &c.file.Network
 	switch c.tab.Get() {
 	case "本机接入":
-		modes := accessModes(c.file.VPN.Protocol)
-		if c.easyConnectCert() {
-			modes = []string{"socks", "独立 SOCKS5", "tun", "系统 TUN"}
-		}
+		modes := accessModes(c.canSelectUnified())
 		if c.file.VPN.Protocol == "atrust" {
 			modes = append(modes, "web", "网页应用")
 		}
@@ -748,18 +763,30 @@ func (c *controller) editor(cx *core.Scope) []ui.FormSection {
 			}
 			form.Children = append(form.Children, c.yamlField(cx, "network.socks_listen", "本地监听地址", &n.SocksListen, "127.0.0.1:1081"))
 			form.Footer = "端口填 0 可自动分配，例如 127.0.0.1:0。"
+			if !c.canSelectUnified() {
+				form.Footer += " " + config.UnifiedRequirement + "。"
+			}
 		} else if n.Mode == "unified_socks" {
 			g, err := client.LoadGatewaySettings(c.manager.GatewaySettingsPath)
-			address := g.Listen
+			address := "socks5h://" + g.Listen
+			controls := box("flex-row items-center gap-2")
 			if err != nil {
 				address = err.Error()
+			} else {
+				controls.Children = append(controls.Children, copyLinkButton(cx, "复制", address))
 			}
+			controls.Children = append(controls.Children, button(gatewayDialog, false, nil, func() { c.dialog.Set(gatewayDialog) }))
 			form.Children = append(form.Children,
-				ui.FormRow{Title: "全局监听地址", Detail: address, Control: button("全局设置", false, nil, func() { c.dialog.Set(gatewayDialog) })},
-				c.yamlField(cx, "network.unified_id", "连接标识", &n.UnifiedID, "可选，默认使用网关地址"))
-			form.Footer = "按网关下发的资源自动匹配，不启动独立端口。同一网关使用多个账号时，请分别填写不同的连接标识。"
+				ui.FormRow{Title: "代理地址", Detail: address, Control: controls},
+				gatewayHint("在应用中设置 SOCKS5 代理并开启代理端域名解析。统一代理仅支持 TCP。"))
+			form.Footer = "多个 VPN 同时匹配时，请在「网络设置 → 冲突规则」中选择连接。"
 		} else {
+			form.Children = append(form.Children, ui.FormRow{Title: "路由冲突", Detail: "多个 VPN 共用一张虚拟网卡。地址或域名冲突时，可指定连接。", Control: button(gatewayDialog, false, nil, func() { c.dialog.Set(gatewayDialog) })})
 			form.Footer = "连接时按系统提示临时授权。最后一个 TUN 连接断开后，辅助进程自动退出。"
+		}
+		if (n.Mode == "socks" || n.Mode == "unified_socks") && c.canSelectUnified() &&
+			c.external("vpn.protocol", "vpn."+c.file.VPN.Protocol+".login_method") {
+			form.Footer += " 连接时会根据实际协议和登录方式检查是否支持统一 SOCKS5。"
 		}
 		return []ui.FormSection{form}
 	case "分流规则", "域名解析":
@@ -782,13 +809,16 @@ func (c *controller) flow(cx *core.Scope) core.Node {
 	n := &c.file.Network
 	mode, rules, summary := "独立 SOCKS5", "域名解析", "DNS 与映射"
 	if n.Mode == "unified_socks" {
-		mode = "统一 SOCKS5 网关"
+		mode = "统一 SOCKS5"
 	}
 	if n.Mode == "web" {
 		mode = "网页应用"
 	}
 	if n.Mode == "tun" {
-		mode, rules, summary = "系统 TUN", "分流规则", "网关下发"
+		mode = "系统 TUN"
+	}
+	if n.Mode == "tun" || n.Mode == "unified_socks" {
+		rules, summary = "分流规则", "网关下发"
 		if n.Routes.Mode == "global" {
 			summary = "全局代理"
 		} else if n.Routes.Mode == "manual" {
@@ -803,7 +833,7 @@ func (c *controller) flow(cx *core.Scope) core.Node {
 	if c.external("vpn.protocol") {
 		protocol = "外部来源"
 	}
-	if c.external("network.tun_routes.mode") && n.Mode == "tun" {
+	if c.external("network.routes.mode") && (n.Mode == "tun" || n.Mode == "unified_socks") {
 		summary = "外部来源"
 	}
 	if c.external("connection.transport", "connection.use_proxy") || c.external("connection.proxy_url") && c.proxy.mode != "socks5" {
@@ -836,7 +866,7 @@ func (c *controller) flow(cx *core.Scope) core.Node {
 			continue
 		}
 		if len(tray.Children) > 0 {
-			tray.Children = append(tray.Children, ui.Icon(lucide.ArrowRight, 14, colors.Faint))
+			tray.Children = append(tray.Children, tintedIcon(lucide.ArrowRight, 14, colors.Faint))
 		}
 		step := item
 		selected := func() bool { return c.tab.Get() == step.name }
@@ -862,14 +892,14 @@ func (c *controller) flow(cx *core.Scope) core.Node {
 						Background: ui.Mix(colors.Surface(), colors.Accent(), 0.05), BorderColor: colors.Accent(),
 						OutlineWidth: 0.5, OutlineColor: colors.Accent(),
 						Shadows:      []core.BoxShadow{{Offset: core.Point{Y: 2}, Blur: 8, Color: ui.Alpha(colors.Accent(), 0.14)}},
-						FocusVisible: ui.FocusRing(cx, 2),
+						FocusVisible: ui.FocusRing(2),
 					}
 				}
 				return core.Style{
 					Background: colors.Surface(), BorderColor: colors.Border(),
 					Hover:        &core.Style{Background: ui.Mix(colors.Surface(), colors.Text(), 0.02), BorderColor: ui.Mix(colors.Border(), colors.Text(), 0.22)},
 					Active:       &core.Style{Background: colors.Hover()},
-					FocusVisible: ui.FocusRing(cx, 2),
+					FocusVisible: ui.FocusRing(2),
 				}
 			},
 			Children: []core.Node{
@@ -878,14 +908,14 @@ func (c *controller) flow(cx *core.Scope) core.Node {
 						Width: core.Pt(28), Height: core.Pt(28), CornerRadius: 7, FlexShrink: core.NoShrink,
 						AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 					},
-					StyleFunc: ui.Filled(iconBg),
-					Children:  []core.Node{ui.Icon(step.icon, 15, iconFg)},
+					StyleFunc: fillColor(iconBg),
+					Children:  []core.Node{tintedIcon(step.icon, 15, iconFg)},
 				},
 				core.View{
 					Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 1},
 					Children: []core.Node{
-						core.Text{Content: step.name, MaxLines: 1, Style: core.Style{FontSize: 13, FontWeight: ui.Semibold}, StyleFunc: ui.Colored(titleFg)},
-						core.Text{Content: step.detail, MaxLines: 1, Style: core.Style{FontSize: 11.5}, StyleFunc: ui.Colored(colors.Muted)},
+						core.Text{Content: step.name, MaxLines: 1, Style: core.Style{FontSize: 13, FontWeight: ui.Semibold}, StyleFunc: textColor(titleFg)},
+						core.Text{Content: step.detail, MaxLines: 1, Style: core.Style{FontSize: 11.5}, StyleFunc: textColor(colors.Muted)},
 					},
 				},
 			},
@@ -944,8 +974,8 @@ func (c *controller) lockedBanner(cx *core.Scope) core.Node {
 			}
 		},
 		Children: []core.Node{
-			ui.Icon(lucide.Lock, 14, tone),
-			ui.Text("此配置正在运行中，编辑已锁定。如需修改参数，请先断开连接。", 12, ui.Medium, tone),
+			tintedIcon(lucide.Lock, 14, tone),
+			styledText("此配置正在运行中，编辑已锁定。如需修改参数，请先断开连接。", 12, ui.Medium, tone),
 		},
 	}
 }
@@ -960,19 +990,19 @@ func (c *controller) noticeStatus(cx *core.Scope) core.Node {
 	fg := colors.Muted
 	switch c.noticeTone {
 	case noticeError:
-		leading = ui.Icon(lucide.CircleAlert, 14, colors.Danger)
+		leading = tintedIcon(lucide.CircleAlert, 14, colors.Danger)
 		fg = colors.Danger
 	case noticeSuccess:
-		leading = ui.Icon(lucide.CircleCheck, 14, colors.Up)
+		leading = tintedIcon(lucide.CircleCheck, 14, colors.Up)
 		fg = colors.Up
 	case noticeWarn:
 		if c.dirty && !c.locked() && msg == "有未保存的修改" {
 			leading = core.View{
 				Style:     core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: ui.RadiusFull, FlexShrink: core.NoShrink},
-				StyleFunc: ui.Filled(colors.Warn),
+				StyleFunc: fillColor(colors.Warn),
 			}
 		} else {
-			leading = ui.Icon(lucide.CircleAlert, 14, colors.Warn)
+			leading = tintedIcon(lucide.CircleAlert, 14, colors.Warn)
 			fg = colors.Warn
 		}
 	}
@@ -986,7 +1016,7 @@ func (c *controller) noticeStatus(cx *core.Scope) core.Node {
 		Content:   msg,
 		Class:     "flex-1 text-xs",
 		MaxLines:  2,
-		StyleFunc: ui.Colored(fg),
+		StyleFunc: textColor(fg),
 	})
 	return row
 }
@@ -1017,7 +1047,7 @@ func (c *controller) window(cx *core.Scope) core.Node {
 			return core.View{
 				TestID:    "窗口按钮分隔线",
 				Style:     core.Style{Position: core.Absolute, Right: core.Pt(0), Width: core.Pt(1), Height: core.Pt(18)},
-				StyleFunc: ui.Filled(colors.Border),
+				StyleFunc: fillColor(colors.Border),
 			}
 		}}
 	}
@@ -1059,7 +1089,7 @@ func (c *controller) window(cx *core.Scope) core.Node {
 		Content: []core.Node{
 			core.View{
 				Style:     core.Style{Height: core.Pt(1), FlexShrink: core.NoShrink},
-				StyleFunc: ui.Filled(colors.Line),
+				StyleFunc: fillColor(colors.Line),
 			},
 			core.Dynamic(func(cx *core.Scope) core.Node {
 				if isOverview() {

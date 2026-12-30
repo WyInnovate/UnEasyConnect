@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"uneasyconnect/internal/easyconnect"
+	"uneasyconnect/internal/protocol"
 )
 
 func TestReconnectPolicy(t *testing.T) {
@@ -124,8 +125,8 @@ type reconnectClient struct {
 
 func (c *reconnectClient) Login(context.Context, string, string) error { c.logins++; return nil }
 func (c *reconnectClient) Close()                                      { c.closed = true }
-func (c *reconnectClient) OpenTunnel(context.Context) (*easyconnect.Tunnel, error) {
-	return &easyconnect.Tunnel{IP: c.ip, PacketConn: c.packets}, nil
+func (c *reconnectClient) OpenTunnel(context.Context) (*protocol.Tunnel, error) {
+	return &protocol.Tunnel{IP: c.ip, PacketConn: c.packets}, nil
 }
 func (c *reconnectClient) Resources() (easyconnect.Resources, error) { return c.resources, nil }
 func (c *reconnectClient) KeepAlive(context.Context) error           { return easyconnect.ErrSessionExpired }
@@ -137,7 +138,7 @@ func TestSOCKSSessionRecreatedAfterCode8(t *testing.T) {
 	}
 	address := ln.Addr().String()
 	ln.Close()
-	cfg := &Config{Protocol: "easyconnect", Mode: "socks", Listen: address, Username: "test", Password: "secret", Timeout: "1s", DNS: "auto"}
+	cfg := &Config{connectionState: connectionState{Listen: address, Username: "test", Password: "secret"}, Protocol: "easyconnect", Mode: "socks", Timeout: "1s", DNS: "auto"}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var clients []*reconnectClient
@@ -148,7 +149,7 @@ func TestSOCKSSessionRecreatedAfterCode8(t *testing.T) {
 		clients = append(clients, c)
 		contexts = append(contexts, ctx)
 		defer c.Close()
-		return runClientSession(ctx, cfg, c, &out, reconnecting, func() {
+		return (outboundPath{}).runClientSession(ctx, cfg, c, &out, reconnecting, func() {
 			ready()
 			if len(clients) == 1 {
 				close(c.packets.failed)

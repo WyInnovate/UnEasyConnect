@@ -1,0 +1,112 @@
+package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/nsgotest"
+
+	"uneasyconnect/internal/client"
+)
+
+func TestUnifiedATrustCAS(t *testing.T) {
+	dir := t.TempDir()
+	var c *controller
+	a := nsgotest.StartApp(t, func(cx *core.Scope) { c = start(cx, dir) }, nsgotest.Storage(map[string]string{}), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	w := a.Surface("title:UnEasyConnect")
+	w.Press("id:添加配置")
+	w.Type("id:配置名称", "review")
+	w.Press("aTrust")
+	w.Press("统一 SOCKS5")
+	w.Press("确定")
+	w.Type("id:网关地址", "https://vpn.example")
+	w.Press("浏览器登录")
+	w.Press("本机接入")
+	if c.file.Network.Mode != "socks" || w.Exists("统一 SOCKS5") {
+		t.Fatal("CAS cannot use the unified gateway")
+	}
+	w.Press("保存配置")
+	if c.dirty {
+		t.Errorf("save failed: %s", c.notice.GetUntracked())
+	}
+}
+func TestExternalModeLabel(t *testing.T) {
+	t.Setenv("UEC_REVIEW_MODE", "unified_socks")
+	file := t.TempDir() + "/profile.yaml"
+	if err := os.WriteFile(file, []byte("vpn: {protocol: atrust, server: 'https://vpn.example', username: demo, password: example}\nnetwork: {mode: {env: UEC_REVIEW_MODE}}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := client.OpenProfile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := new(connection)
+	m := sessionState{sessions: map[string]*connection{file: conn}}
+	event := client.ConnectionEvent{Path: file, Protocol: "atrust", Mode: "unified_socks", Ready: true, Listen: "127.0.0.1:17890"}
+	if !m.applyEvent(conn, event, time.Now()) {
+		t.Fatal("event dropped")
+	}
+	label := summarizeProfile(f).listLabel(conn)
+	event.Ready = false
+	if !m.applyEvent(conn, event, time.Now()) || conn.listen != "" || conn.state != "重连中" {
+		t.Fatal("stale listener")
+	}
+	m.sessions[file] = new(connection)
+	if m.applyEvent(conn, event, time.Now()) {
+		t.Fatal("stale connection updated")
+	}
+	t.Logf("mode not available in the unresolved profile, label=%q", label)
+	if !strings.Contains(label, "统一 SOCKS5") {
+		t.Error("runtime mode missing from UI event")
+	}
+}
+
+func TestEditorPreservesExternalMode(t *testing.T) {
+	var editor editorState
+	editor.file.VPN.Protocol = "atrust"
+	editor.file.VPN.ATrust = &client.ATrustOptions{}
+	editor.file.Network.Mode = "unified_socks"
+	editor.file.Sources = client.Sources{"network.mode": {Env: "EXTERNAL_MODE"}}
+	editor.switchMethod("password", "cas")
+	if editor.file.Sources["network.mode"].Env != "EXTERNAL_MODE" || editor.file.Network.Mode != "unified_socks" {
+		t.Fatal("external mode was rewritten")
+	}
+}
+
+func TestExternalProtocolEditor(t *testing.T) {
+	if nsgotest.Target() != "" {
+		t.Skip("in-process editor")
+	}
+	dir := t.TempDir()
+	path := dir + "/demo.yaml"
+	data := "vpn: {protocol: {env: UEC_PROTOCOL}, server: 'https://vpn.example', username: demo, password: demo}\n" +
+		"connection: {tls: {verify: {env: UEC_VERIFY}}}\nnetwork: {mode: socks, socks_listen: '127.0.0.1:1081'}\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var c *controller
+	a := nsgotest.StartApp(t, func(cx *core.Scope) { c = start(cx, dir) }, nsgotest.Storage(map[string]string{}), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	w := a.Surface("title:UnEasyConnect")
+	w.Press("配置")
+	w.Press("高级设置")
+	if !w.Enabled("id:网关证书指纹1") {
+		t.Fatal("unresolved verification value disabled fingerprint editing")
+	}
+	pin := strings.Repeat("ab", 32)
+	w.Type("id:网关证书指纹1", pin)
+	w.Press("本机接入")
+	w.Press("统一 SOCKS5")
+	c.ensureAccessMode()
+	if c.file.Network.Mode != "unified_socks" || w.Exists("id:本地监听地址") {
+		t.Fatal("unknown protocol forced independent SOCKS")
+	}
+	w.Press("保存配置")
+	w.Find("text:配置已保存")
+	f, err := client.OpenProfile(path)
+	if err != nil || f.Network.Mode != "unified_socks" || f.Sources["vpn.protocol"].Env != "UEC_PROTOCOL" || f.Sources["connection.tls.verify"].Env != "UEC_VERIFY" || f.Connection.TLS.Fingerprint != pin {
+		t.Fatal("lost protocol binding, TLS settings or mode", err)
+	}
+}

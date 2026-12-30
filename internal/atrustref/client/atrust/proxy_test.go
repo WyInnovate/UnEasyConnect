@@ -10,7 +10,7 @@ import (
 
 	"uneasyconnect/internal/atrustref/client"
 	"uneasyconnect/internal/atrustref/resolve"
-	"uneasyconnect/internal/easyconnect"
+	"uneasyconnect/internal/protocol"
 	"uneasyconnect/internal/vpn"
 )
 
@@ -26,6 +26,16 @@ func TestProxyAndTUNDomainL3(t *testing.T) {
 		t.Fatal(err)
 	}
 	local := netip.MustParseAddr("192.0.2.8")
+	matchPacket := core.PacketMatcher()
+	for _, tc := range []struct {
+		host string
+		port uint16
+		want bool
+	}{{"api.test", 443, true}, {"web.test", 443, true}, {"blocked.test", 443, false}, {"api.test", 80, false}} {
+		if known, allowed, _ := matchPacket("udp", tc.host, tc.port); !known || allowed != tc.want {
+			t.Fatal(tc, known, allowed)
+		}
+	}
 	dest := netip.MustParseAddr("10.0.0.1")
 	mappings := map[string][]netip.Addr{
 		"api.test": {dest}, "web.test": {dest}, "blocked.test": {dest}, "bad.test": {netip.MustParseAddr("10.0.0.9")},
@@ -41,7 +51,7 @@ func TestProxyAndTUNDomainL3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy, err := vpn.New(&easyconnect.Tunnel{IP: local, PacketConn: packet}, nil, mappings)
+	proxy, err := vpn.New(&protocol.Tunnel{IP: local, PacketConn: packet}, nil, mappings)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
 	diag "uneasyconnect/internal/diagnostic"
 	"uneasyconnect/internal/resourceinfo"
 )
@@ -27,6 +28,7 @@ type ResourceRule struct {
 	MinPort, MaxPort uint16
 }
 type domainGrant struct {
+	host    string
 	rule    ResourceRule
 	expires time.Time
 }
@@ -52,6 +54,7 @@ type ResourcePolicy struct {
 	limits map[netip.Addr]map[uint16]bool
 	view   *Resources
 
+	learnMu  sync.Mutex // Serializes DNS grants and route callbacks, never packet readers.
 	mu       sync.RWMutex
 	rules    []ResourceRule
 	dns      []netip.Addr
@@ -294,7 +297,15 @@ func (p *ResourcePolicy) Allow(packet []byte) bool {
 		}
 		port = binary.BigEndian.Uint16(packet[h+2 : h+4])
 	}
-	ip := netip.AddrFrom4([4]byte(packet[16:20]))
+	return p.AllowsDestination(netip.AddrFrom4([4]byte(packet[16:20])), proto, port)
+}
+
+// AllowsDestination checks the same grants when selecting a TUN member
+// before its private stack has constructed a packet.
+func (p *ResourcePolicy) AllowsDestination(ip netip.Addr, proto byte, port uint16) bool {
+	if !ip.Is4() || (proto != 1 && proto != 6 && proto != 17) {
+		return false
+	}
 	// Apply the endpoint veto before DNS, subnet and learned-domain grants.
 	if allowed, limited := p.limits[ip]; limited && (proto != 6 || !allowed[port]) {
 		return false
@@ -326,8 +337,8 @@ func (p *ResourcePolicy) Allow(packet []byte) bool {
 	return false
 }
 func (p *ResourcePolicy) SetRouteHandler(fn func(netip.Addr) error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.learnMu.Lock()
+	defer p.learnMu.Unlock()
 	p.addRoute = fn
 }
 
@@ -338,6 +349,7 @@ type dnsRouteError struct{ error }
 func (e *dnsRouteError) Unwrap() error { return e.error }
 
 func (p *ResourcePolicy) Learn(domain string, ip netip.Addr, ttl uint32) error {
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
 	if p.view != nil {
 		// Never replace a guarded static destination by learning another IP.
 		pinned := p.view.Hosts[strings.TrimSuffix(strings.ToLower(domain), ".")]
@@ -351,48 +363,72 @@ func (p *ResourcePolicy) Learn(domain string, ip netip.Addr, ttl uint32) error {
 	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.learnMu.Lock()
+	defer p.learnMu.Unlock()
+	now := time.Now()
 	var grants []domainGrant
 	for _, r := range p.rules {
 		if r.Domain != "" && domainMatches(r.Domain, domain) {
-			grants = append(grants, domainGrant{r, time.Now().Add(time.Duration(max(ttl, 1)) * time.Second)})
-		}
-	}
-	if len(p.grants) >= 4096 {
-		for addr, values := range p.grants {
-			alive := values[:0]
-			for _, g := range values {
-				if time.Now().Before(g.expires) {
-					alive = append(alive, g)
-				}
-			}
-			if len(alive) == 0 {
-				delete(p.grants, addr)
-			} else {
-				p.grants[addr] = alive
-			}
-		}
-		if _, exists := p.grants[ip]; !exists && len(p.grants) >= 4096 {
-			return errors.New("VPN domain address limit exceeded")
+			grants = append(grants, domainGrant{rule: r, expires: now.Add(time.Duration(max(ttl, 1)) * time.Second), host: domain})
 		}
 	}
 	if len(grants) == 0 {
 		return nil
+	}
+	if _, ok := p.grants[ip]; !ok && len(p.grants) >= 4096 {
+		// TUN grants are reaped by ExpireRoutes only after route cleanup.
+		if p.addRoute == nil {
+			p.prune(now, nil)
+		}
+		if len(p.grants) >= 4096 {
+			return errors.New("VPN domain address limit exceeded")
+		}
+	}
+	if len(p.grants[ip]) >= 4096 && !slices.ContainsFunc(p.grants[ip], func(g domainGrant) bool { return g.host == domain || !now.Before(g.expires) }) {
+		return errors.New("VPN domain grant limit exceeded")
 	}
 	if p.addRoute != nil {
 		if err := p.addRoute(ip); err != nil {
 			return &dnsRouteError{err}
 		}
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	current := p.grants[ip][:0]
 	for _, g := range p.grants[ip] {
-		if time.Now().Before(g.expires) && !domainMatches(g.rule.Domain, domain) {
+		if now.Before(g.expires) && g.host != domain {
 			current = append(current, g)
 		}
 	}
 	p.grants[ip] = append(current, grants...)
 	return nil
+}
+
+// ExpireRoutes serializes expiry with new grants. A failed removal keeps
+// a tombstone for retry, never an authorization for expired traffic.
+func (p *ResourcePolicy) ExpireRoutes(now time.Time, remove func(netip.Addr) error) {
+	p.learnMu.Lock()
+	defer p.learnMu.Unlock()
+	p.prune(now, remove)
+}
+
+func (p *ResourcePolicy) prune(now time.Time, remove func(netip.Addr) error) {
+	for ip, values := range p.grants {
+		if !slices.ContainsFunc(values, func(g domainGrant) bool { return !now.Before(g.expires) }) {
+			continue
+		}
+		expired := !slices.ContainsFunc(values, func(g domainGrant) bool { return now.Before(g.expires) })
+		if expired && remove != nil && remove(ip) != nil {
+			continue
+		}
+		p.mu.Lock()
+		if expired {
+			delete(p.grants, ip)
+		} else {
+			p.grants[ip] = slices.DeleteFunc(values, func(g domainGrant) bool { return !now.Before(g.expires) })
+		}
+		p.mu.Unlock()
+	}
 }
 
 // ObserveDNS accepts answers only from configured VPN DNS servers, port 53.
@@ -447,6 +483,21 @@ func (p *ResourcePolicy) SetDNS(servers []netip.Addr) {
 	p.dns = append([]netip.Addr{}, servers...)
 }
 
+// MatchesDomain checks the original gateway grant without resolving a name
+// or learning an address. DNS has no service port, so protocol zero asks
+// only whether this name needs service selection when a flow arrives.
+func (p *ResourcePolicy) MatchesDomain(host string, proto byte, port uint16) bool {
+	for _, r := range p.rules {
+		if r.Domain == "" || !domainMatches(r.Domain, host) {
+			continue
+		}
+		if proto == 0 || (r.Protocol == 0 || r.Protocol == proto) && (proto == 1 || port >= r.MinPort && port <= r.MaxPort) {
+			return true
+		}
+	}
+	return false
+}
+
 // AllowsTCPResource checks the original SOCKS target. DNS exceptions and
 // learned domain addresses are never independent IP grants.
 func (p *ResourcePolicy) AllowsTCPResource(host string, port uint16) bool {
@@ -454,6 +505,9 @@ func (p *ResourcePolicy) AllowsTCPResource(host string, port uint16) bool {
 		return false
 	}
 	ip, _ := netip.ParseAddr(host)
+	if !ip.IsValid() {
+		return p.MatchesDomain(host, 6, port)
+	}
 	if ports, limited := p.limits[ip]; limited && !ports[port] {
 		return false
 	}
@@ -462,9 +516,6 @@ func (p *ResourcePolicy) AllowsTCPResource(host string, port uint16) bool {
 	for _, r := range p.rules {
 		if r.Protocol != 0 && r.Protocol != 6 || port < r.MinPort || port > r.MaxPort {
 			continue
-		}
-		if !ip.IsValid() && r.Domain != "" && domainMatches(r.Domain, host) {
-			return true
 		}
 		for _, prefix := range r.Prefixes {
 			if prefix.Contains(ip) {

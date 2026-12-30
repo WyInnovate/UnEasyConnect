@@ -10,6 +10,8 @@ import (
 	"sync"
 
 	"github.com/xtaci/smux"
+
+	"uneasyconnect/internal/protocol"
 	"uneasyconnect/internal/systemtun"
 )
 
@@ -140,15 +142,16 @@ func (h *helper) open(ip netip.Addr, tunnel systemtun.PacketTunnel, p systemtun.
 }
 func (l *remoteLink) pump(src, dst systemtun.PacketTunnel) {
 	defer l.wg.Done()
+	buf := make([]byte, protocol.MaxPacketSize)
 	for {
-		b, err := src.ReadPacket()
+		b, err := protocol.ReadPacketInto(src, buf)
 		if src == l.packets && errors.Is(err, io.EOF) {
 			// Only use a reply from the helper, not a control transport error.
 			l.mu.Lock()
-			reply, _ := call(l.ctrl, request{Op: "failure"})
+			reply, failure := call(l.ctrl, request{Op: "failure"})
 			l.mu.Unlock()
 			if reply.Error != "" {
-				err = errors.New(reply.Error)
+				err = failure
 			}
 		}
 		if err == nil {
@@ -167,6 +170,20 @@ func (l *remoteLink) command(r request) error {
 	defer l.mu.Unlock()
 	_, err := call(l.ctrl, r)
 	return err
+}
+func (l *remoteLink) Update(p systemtun.Plan) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	reply, err := call(l.ctrl, request{Op: "update", Plan: &p, Mappings: p.Mappings})
+	if p.Report != nil {
+		for _, event := range reply.Events {
+			p.Report(event)
+		}
+	}
+	return err
+}
+func (l *remoteLink) RemoveRoute(ip netip.Addr) error {
+	return l.command(request{Op: "unroute", IP: ip})
 }
 func (l *remoteLink) AddRoute(ip netip.Addr) error { return l.command(request{Op: "route", IP: ip}) }
 func (l *remoteLink) MapDNS(addr netip.AddrPort) (func() error, error) {

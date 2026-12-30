@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xtaci/smux"
+
 	"uneasyconnect/internal/systemtun"
 )
 
@@ -34,9 +35,11 @@ type request struct {
 	Resolver netip.AddrPort
 }
 type response struct {
-	Name, Error string
-	Setup       *systemtun.SetupError  `json:",omitempty"`
-	Events      []systemtun.RouteEvent `json:",omitempty"`
+	Name, Error    string
+	Setup          *systemtun.SetupError  `json:",omitempty"`
+	Events         []systemtun.RouteEvent `json:",omitempty"`
+	RollbackFailed bool                   `json:",omitempty"`
+	NotOwned       bool                   `json:",omitempty"`
 }
 
 const maxControl = 2 << 20
@@ -102,7 +105,13 @@ func (p *packets) WritePacket(b []byte) error {
 	return err
 }
 func (p *packets) ReadPacket() ([]byte, error) {
-	var size [2]byte
+	return p.ReadPacketInto(make([]byte, 65535))
+}
+func (p *packets) ReadPacketInto(buf []byte) ([]byte, error) {
+	if len(buf) < 65535 {
+		return nil, io.ErrShortBuffer
+	}
+	size := buf[:2]
 	if _, err := io.ReadFull(p, size[:]); err != nil {
 		return nil, err
 	}
@@ -110,7 +119,7 @@ func (p *packets) ReadPacket() ([]byte, error) {
 	if n < 20 {
 		return nil, errors.New("short TUN packet")
 	}
-	b := make([]byte, n)
+	b := buf[:n]
 	if _, err := io.ReadFull(p, b); err != nil {
 		return nil, err
 	}
@@ -138,10 +147,16 @@ func call(c net.Conn, r request) (response, error) {
 		return reply, err
 	}
 	if reply.Error != "" {
+		if reply.NotOwned {
+			return reply, systemtun.ErrRouteNotOwned
+		}
 		err := errors.New(reply.Error)
 		if reply.Setup != nil {
 			reply.Setup.Err = err
-			return reply, reply.Setup
+			err = reply.Setup
+		}
+		if reply.RollbackFailed {
+			err = &systemtun.RouteRollbackError{Err: err}
 		}
 		return reply, err
 	}

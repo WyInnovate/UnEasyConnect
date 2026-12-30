@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -49,12 +50,18 @@ type Manager struct {
 	// OnDomainSaved applies just the saved domain to a matching editor revision.
 	OnDomainSaved     func(apply func(*ProfileFile) bool)
 	OnDomainSaveError func(path, message string)
-	// OnTunnel receives the initial network and subsequent successful route additions.
+	// OnTunnel receives the initial network and subsequent successful route changes.
 	// It must enqueue the update without blocking or calling back into Manager.
-	OnTunnel func(path string, info TunnelInfo)
-	mu       sync.Mutex
-	unified  *unifiedHub
-	sessions map[string]*session
+	OnTunnel   func(path string, info TunnelInfo)
+	mu         sync.Mutex
+	unified    *unifiedHub
+	tunMu      sync.Mutex // serializes changes to the shared device, never packet I/O
+	tun        *sharedTUN
+	tunBackend systemtun.Backend
+	tunRelease func()
+	tunUsers   int
+	tunRoutes  []netip.Prefix // active and pending shared routes under mu
+	sessions   map[string]*session
 }
 
 type session struct {
@@ -62,12 +69,17 @@ type session struct {
 	change         *DomainSwitch
 	rememberDomain bool
 	hub            *unifiedHub
+	routeOwner     string
+	settings       *GatewaySettings
 	manager        *Manager
 	openTUN        systemtun.Backend
 	file           os.FileInfo
 	label          string
 	name           string
 	endpoints      map[netip.Addr]bool
+	pending        map[netip.Addr]bool
+	dynamic        map[netip.Addr]bool
+	generation     uint64
 	plan           systemtun.Plan
 	ip             netip.Addr
 	listen         string
@@ -182,6 +194,20 @@ func (m *Manager) Connect(ctx context.Context, path string, out io.Writer, obser
 
 // ConnectDomain uses a transient selection without editing the profile before authentication.
 func (m *Manager) ConnectDomain(ctx context.Context, path string, out io.Writer, observe func(bool, string), change *DomainSwitch) (result error) {
+	return m.ObserveDomain(ctx, path, out, func(event ConnectionEvent) {
+		if observe != nil {
+			observe(event.Ready, event.Listen)
+		}
+	}, change)
+}
+
+// ConnectionEvent describes one attempt using resolved, public access-mode names.
+type ConnectionEvent struct {
+	Path, Protocol, Mode, Listen string
+	Ready                        bool
+}
+
+func (m *Manager) ObserveDomain(ctx context.Context, path string, out io.Writer, observe func(ConnectionEvent), change *DomainSwitch) (result error) {
 	defer func() { diag.Printf(ctx, "session.end result=%s", diag.Result(result)) }()
 	name, _ := ctx.Value(profileNameKey{}).(string)
 	s, err := m.acquireNamed(path, name)
@@ -208,26 +234,23 @@ func (m *Manager) ConnectDomain(ctx context.Context, path string, out io.Writer,
 	if m.OnProfile != nil {
 		m.OnProfile(path, cfg.Protocol, cfg.Server)
 	}
+	if cfg.Mode == "connect" || cfg.Mode == "unified_socks" {
+		if err := s.configureNetwork(&cfg); err != nil {
+			return err
+		}
+	}
 	cfg.passwordUI = m.PasswordUI
-	if cfg.Mode == "connect" && m.AcquireTUN != nil {
-		open, release, err := m.AcquireTUN(ctx)
-		if err != nil {
+	if cfg.Mode == "connect" {
+		if err := s.acquireTUN(ctx); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
-		defer release()
-		s.openTUN = open
+		defer s.releaseTUN()
+		defer func() { result = joinCleanup(result, s.leaveTUN()) }()
 	}
-	if cfg.Mode == "unified_socks" {
-		settings, err := LoadGatewaySettings(m.GatewaySettingsPath)
-		if err != nil {
-			return err
-		}
-		cfg.unified = &settings
-		cfg.Listen = settings.Listen
-	} else if cfg.Mode == "socks" {
+	if cfg.Mode == "socks" {
 		addr, err := netip.ParseAddrPort(cfg.Listen)
 		if err != nil {
 			return err
@@ -240,24 +263,65 @@ func (m *Manager) ConnectDomain(ctx context.Context, path string, out io.Writer,
 	}
 	return connect(context.WithValue(ctx, sessionKey{}, s), cfg, path, out, func(ready bool) {
 		if observe != nil {
-			if cfg.unified != nil {
-				observe(ready, cfg.unified.Listen)
-			} else {
-				observe(ready, s.listen)
+			event := ConnectionEvent{Path: path, Protocol: cfg.Protocol, Mode: cfg.Mode, Listen: s.listen, Ready: ready}
+			if event.Mode == "connect" {
+				event.Mode = "tun"
 			}
+			if cfg.unified != nil {
+				event.Listen = cfg.unified.Listen
+			}
+			observe(event)
 		}
 	})
 }
 
-// The old interface has been removed before a retry. Its routes remain
-// reserved against peers, but must not block this session's new gateway.
+// Peers must agree on the IP assignments for their entire lifetime,
+// including reconnects. Otherwise old and new plans could overlap.
+func (s *session) configureNetwork(cfg *Config) error {
+	m := s.manager
+	settings, err := LoadGatewaySettings(m.GatewaySettingsPath)
+	if err != nil {
+		return err
+	}
+	owner := cfg.unifiedOwner()
+	if cfg.Mode == "unified_socks" {
+		cfg.unified = &settings
+		cfg.Listen = settings.Listen
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, peer := range m.sessions {
+		if peer == s || peer.settings == nil {
+			continue
+		}
+		if !maps.Equal(settings.Routes, peer.settings.Routes) {
+			return &sessionConflict{errors.New("网络冲突规则已修改，请先断开所有 TUN 和统一 SOCKS5 连接，再重新连接。")}
+		}
+		if peer.routeOwner == owner {
+			for _, id := range settings.Routes {
+				if id == owner {
+					return &sessionConflict{fmt.Errorf("冲突规则同时指向当前配置和「%s」，请为同名配置设置不同的 network.unified_id。", peer.displayName())}
+				}
+			}
+		}
+	}
+	s.settings, s.routeOwner = &settings, owner
+	return nil
+}
+
+// Keep shared routes and the offline scope during a retry. The next attempt
+// replaces its own reservation only after the device update succeeds.
 func (s *session) beginRetry() {
 	s.manager.mu.Lock()
 	defer s.manager.mu.Unlock()
+	s.generation++
 	s.retrying = true
 	s.domains = nil
 	s.tunReady = false
 	clear(s.endpoints)
+	// This attempt's link is closed. A failed rollback no longer needs
+	// to block reservations on the next attempt.
+	clear(s.pending)
 }
 
 func (s *session) protect(ip netip.Addr) error {
@@ -267,11 +331,14 @@ func (s *session) protect(ip netip.Addr) error {
 	}
 	s.manager.mu.Lock()
 	defer s.manager.mu.Unlock()
+	if contains(s.manager.tunRoutes, ip) {
+		return &stopReconnectError{&sessionConflict{fmt.Errorf("连接 VPN 需要的地址 %s 已由共享 TUN 使用，请检查分流规则。", ip)}}
+	}
 	for _, other := range s.manager.sessions {
 		if other == s && s.retrying {
 			continue
 		}
-		if other.ip == ip || contains(other.plan.Routes, ip) {
+		if other.pending[ip] || other.ip == ip || contains(other.plan.Routes, ip) {
 			return &stopReconnectError{&sessionConflict{fmt.Errorf("连接 VPN 需要的地址 %s 正由「%s」使用。请检查分流规则后重试。", ip, other.displayName())}}
 		}
 	}
@@ -332,6 +399,11 @@ func (s *session) reserveTUN(ip netip.Addr, p systemtun.Plan, automatic bool) (s
 	var peers []peerBypass
 	requested := p.Routes
 	for _, peer := range s.manager.sessions {
+		for addr := range peer.pending {
+			if addr == ip || contains(requested, addr) {
+				return p, nil, &sessionConflict{peerRouteError(addr, peer.displayName())}
+			}
+		}
 		for addr := range peer.endpoints {
 			if addr == ip || contains(requested, addr) {
 				if p.Report != nil {
@@ -356,6 +428,8 @@ func (s *session) reserveTUN(ip netip.Addr, p systemtun.Plan, automatic bool) (s
 	}
 	// systemtun.Open re-normalizes its copy. Keep our shared slices independent.
 	p.Report = nil
+	s.generation++
+	s.dynamic = nil
 	s.ip, s.plan = ip, p
 	s.plan.Routes = slices.Clone(p.Routes)
 	s.plan.Domains = slices.Clone(p.Domains)
@@ -372,28 +446,72 @@ func (s *session) reportTunnel(name string) {
 	}
 }
 
+// A pending addition excludes conflicting endpoints and plans while the
+// operating system (or the privileged helper) is working. Removal keeps
+// the committed reservation until the OS has acknowledged the deletion.
 func (s *session) addRoute(name string, ip netip.Addr, add func(string, netip.Addr) error) error {
+	return s.changeRoute(name, ip, true, add)
+}
+
+func (s *session) changeRoute(name string, ip netip.Addr, adding bool, apply func(string, netip.Addr) error) error {
 	if s == nil {
-		return add(name, ip)
+		return apply(name, ip)
 	}
-	s.manager.mu.Lock()
-	defer s.manager.mu.Unlock()
-	if s.manager.sessions[s.label] != s {
-		return errors.New("session closed")
+	m := s.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions[s.label] != s || s.retrying {
+		return errors.New("inactive TUN session")
 	}
-	if contains(s.plan.Routes, ip) {
-		return nil
+	if s.pending[ip] {
+		return errors.New("route update in progress")
 	}
-	for _, peer := range s.manager.sessions {
-		if peer.endpoints[ip] || peer.ip == ip || contains(peer.plan.Routes, ip) {
-			return &systemtun.SetupError{Stage: "route_add", Reason: "session_conflict", Source: "session", Prefix: netip.PrefixFrom(ip, 32),
-				Err: peerRouteError(ip, peer.displayName())}
+	if adding {
+		if contains(s.plan.Routes, ip) {
+			return nil
 		}
+		for _, peer := range m.sessions {
+			if peer.pending[ip] || peer.endpoints[ip] || peer.ip == ip || contains(peer.plan.Routes, ip) {
+				return &systemtun.SetupError{Stage: "route_add", Reason: "session_conflict", Source: "session", Prefix: netip.PrefixFrom(ip, 32), Err: peerRouteError(ip, peer.displayName())}
+			}
+		}
+	} else if !s.dynamic[ip] {
+		return errors.New("not a dynamic route")
 	}
-	if err := add(name, ip); err != nil {
+	generation := s.generation
+	if s.pending == nil {
+		s.pending = make(map[netip.Addr]bool)
+	}
+	s.pending[ip] = true
+	m.mu.Unlock()
+	err := apply(name, ip)
+	m.mu.Lock()
+	if m.sessions[s.label] != s || generation != s.generation {
+		return errors.New("TUN session changed")
+	}
+	var rollback *systemtun.RouteRollbackError
+	if adding && errors.As(err, &rollback) {
+		// The OS may still route to this link. Do not publish the IP as
+		// usable, or let a peer claim it before teardown.
 		return err
 	}
-	s.plan.Routes = append(s.plan.Routes, netip.PrefixFrom(ip, 32))
+	delete(s.pending, ip)
+	if err != nil {
+		return err
+	}
+	prefix := netip.PrefixFrom(ip, 32)
+	if adding {
+		if s.dynamic == nil {
+			s.dynamic = make(map[netip.Addr]bool)
+		}
+		s.dynamic[ip] = true
+		s.plan.Routes = append(s.plan.Routes, prefix)
+	} else {
+		delete(s.dynamic, ip)
+		if i := slices.Index(s.plan.Routes, prefix); i >= 0 {
+			s.plan.Routes = append(s.plan.Routes[:i:i], s.plan.Routes[i+1:]...)
+		}
+	}
 	s.reportTunnel(name)
 	return nil
 }

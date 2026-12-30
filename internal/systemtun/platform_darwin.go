@@ -16,7 +16,8 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
-	"uneasyconnect/internal/easyconnect"
+
+	"uneasyconnect/internal/protocol"
 )
 
 func CheckSupport() error {
@@ -144,11 +145,14 @@ func ConfigureMappingDNS(name string, address netip.AddrPort, domains []string, 
 	if !address.Addr().IsLoopback() || address.Port() == 0 || len(domains) == 0 {
 		return nil, errors.New("invalid local mapping DNS configuration")
 	}
+	if slices.Contains(domains, ".") {
+		return configureDNSKey("State:/Network/Service/UnEasyConnect-"+name+"-Hosts/DNS", Plan{DNS: []netip.Addr{address.Addr()}}, address.Port())
+	}
 	domains = slices.Clone(domains)
 	for i, domain := range domains {
 		domain = strings.TrimPrefix(domain, ".")
 		domains[i] = domain
-		if _, err := easyconnect.NormalizeHost(domain); err != nil {
+		if _, err := protocol.NormalizeHost(domain); err != nil {
 			return nil, err
 		}
 		if strings.ContainsAny(domain, " \t\r\n") {

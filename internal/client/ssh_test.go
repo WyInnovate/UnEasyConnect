@@ -143,7 +143,7 @@ Host *
 	opts := SSHOptions{Host: "exit-test", ConfigFile: file}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if hop, err := opts.firstHop(ctx); err != nil || hop != "127.0.0.1" {
+	if hop, err := sshFirstHop(opts, ctx); err != nil || hop != "127.0.0.1" {
 		t.Fatalf("first hop %s: %v", hop, err)
 	}
 	cfg := Config{SSH: opts, Outbound: "ssh", Protocol: "easyconnect", Mode: "probe", Server: gateway.URL, Timeout: "5s", Insecure: true}
@@ -160,6 +160,9 @@ Host *
 	}
 	for i := 0; i < 100 && active.Load() != 0; i++ {
 		time.Sleep(10 * time.Millisecond)
+	}
+	if cfg.Proxy != "" {
+		t.Fatal("temporary SSH listener persisted across attempts")
 	}
 	if attempts != 2 || hops.Load() != 3 || active.Load() != 0 {
 		t.Fatalf("forwarded %d, active %d", hops.Load(), active.Load())

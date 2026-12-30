@@ -10,7 +10,7 @@ import (
 	refclient "uneasyconnect/internal/atrustref/client"
 	"uneasyconnect/internal/atrustref/resolve"
 	"uneasyconnect/internal/diagnostic"
-	"uneasyconnect/internal/easyconnect"
+	"uneasyconnect/internal/protocol"
 )
 
 type streamCore interface {
@@ -20,12 +20,12 @@ type streamCore interface {
 	DialTCP(context.Context, *net.TCPAddr) (net.Conn, error)
 }
 
-func newStreamDial(core streamCore) easyconnect.StreamDialFunc {
+func newStreamDial(core streamCore) protocol.StreamDialFunc {
 	var tcp, l3, miss, dns sync.Once
 	return func(ctx context.Context, host string, port int, mapped bool, lookup func() (netip.Addr, error)) (net.Conn, error) {
 		var domain refclient.DomainResource
 		if _, err := netip.ParseAddr(host); err != nil {
-			host, err = easyconnect.NormalizeHost(host)
+			host, err = protocol.NormalizeHost(host)
 			if err != nil {
 				return nil, err
 			}
@@ -43,7 +43,7 @@ func newStreamDial(core streamCore) easyconnect.StreamDialFunc {
 				// ProxyTarget resolves and binds this name to a private stack
 				// destination. Never require an unrelated IP grant for it.
 				l3.Do(func() { diagnostic.Printf(ctx, "atrust.stream channel=l3") })
-				return nil, easyconnect.ErrStreamUnhandled
+				return nil, protocol.ErrStreamUnhandled
 			}
 			if mapped || domain.Mapping != nil {
 				domain.AddrPretend = false
@@ -75,7 +75,7 @@ func newStreamDial(core streamCore) easyconnect.StreamDialFunc {
 		}
 		if domain.AppID == "" && core.HasL3TCP(addr.IP, port) {
 			l3.Do(func() { diagnostic.Printf(ctx, "atrust.stream channel=l3") })
-			return nil, easyconnect.ErrStreamUnhandled
+			return nil, protocol.ErrStreamUnhandled
 		}
 		miss.Do(func() { diagnostic.Printf(ctx, "atrust.stream result=no_resource") })
 		return nil, refclient.ErrResourceNotFound
@@ -84,7 +84,7 @@ func newStreamDial(core streamCore) easyconnect.StreamDialFunc {
 
 // Keep the existing tunnel and manual host rules authoritative. An SPA
 // proxy alone never grants access to a host, port or ordinary L3 resource.
-func (c *Client) streamDial() easyconnect.StreamDialFunc {
+func (c *Client) streamDial() protocol.StreamDialFunc {
 	tunnel := newStreamDial(c.core)
 	web, d := c.spaWeb, c.d
 	if web == nil || !d.verifiedGateway() {
@@ -114,5 +114,47 @@ func (c *Client) TCPMatcher() func(string, uint16) bool {
 		}
 		_, key, ok := web.match(host, port)
 		return ok && !known(key.host, key.port)
+	}
+}
+
+// TCPConflictMatcher tracks explicit policy updates, including withdrawals.
+// It must never be used to authorize a dial. Session shutdown clears live
+// authorization but is not a policy withdrawal.
+func (c *Client) TCPConflictMatcher() func(string, uint16) bool {
+	tunnel := c.core.TCPMatcher()
+	if c.spaWeb == nil {
+		return tunnel
+	}
+	advertised, known := &c.spaWeb.advertised, c.core.TCPResourceKnown()
+	return func(host string, port uint16) bool {
+		if tunnel(host, port) {
+			return true
+		}
+		scope := advertised.Load()
+		if scope == nil {
+			return false
+		}
+		key := webEndpoint{webHost(host), port}
+		_, ok := (*scope)[key]
+		return ok && !known(key.host, port)
+	}
+}
+
+// TCPDomainInfo exposes only service-specific metadata for unified routing.
+// An explicitly denied port must never fall through to an IP-only grant.
+type TCPDomainInfo struct {
+	Known, NodeResolved bool
+	Mapping             []netip.Addr
+}
+
+func (c *Client) TCPDomainInfo() func(string, uint16) TCPDomainInfo {
+	rules, _ := c.core.DomainResources()
+	return func(host string, port uint16) TCPDomainInfo {
+		rule, known := rules.Select(host, "tcp", int(port))
+		info := TCPDomainInfo{Known: known, NodeResolved: rule.AddrPretend && !rule.EnableTCPPrefL3}
+		if rule.Mapping != nil {
+			info.Mapping = rule.Mapping.IPs
+		}
+		return info
 	}
 }

@@ -18,7 +18,7 @@ func validSSHHost(host string) bool {
 	return host != "" && !strings.HasPrefix(host, "-") && !strings.ContainsAny(host, " \t\r\n\x00/\\;&|$\x60<>\"'()")
 }
 
-func (s SSHOptions) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
+func sshCommand(s SSHOptions, ctx context.Context, args ...string) (*exec.Cmd, error) {
 	exe := s.Executable
 	if exe == "" {
 		exe = "ssh"
@@ -49,12 +49,12 @@ func (s SSHOptions) command(ctx context.Context, args ...string) (*exec.Cmd, err
 
 // Follow the first jump recursively. OpenSSH handles all actual authentication
 // and forwarding. Arbitrary ProxyCommand programs have no inferable peer.
-func (s SSHOptions) firstHop(ctx context.Context) (string, error) {
+func sshFirstHop(s SSHOptions, ctx context.Context) (string, error) {
 	host := s.Host
 	seen := map[string]bool{}
 	for len(seen) < 32 && !seen[host] && validSSHHost(host) {
 		seen[host] = true
-		cmd, err := s.command(ctx, "-G", "-N", "-T", host)
+		cmd, err := sshCommand(s, ctx, "-G", "-N", "-T", host)
 		if err != nil {
 			return "", err
 		}
@@ -159,10 +159,8 @@ func sshFailure(log string) error {
 	return fmt.Errorf("SSH 隧道断开，请检查 OpenSSH 配置和跳板机连接: %w", io.ErrUnexpectedEOF)
 }
 
-func runSSH(ctx context.Context, base *Config, path string, out io.Writer, reconnecting bool, ready func()) error {
-	// The listener and route exclusions belong to this attempt. Preserve any
-	// interactive VPN credential change for the next automatic login.
-	cfg := *base
+func runSSH(ctx context.Context, cfg *Config, path string, out io.Writer, reconnecting bool, ready func()) error {
+	var route outboundPath
 	// Custom SSH ProxyCommands may only expose the first hop via manual exclusions.
 	if cfg.Exclude != "" {
 		for _, addr := range strings.Split(cfg.Exclude, ",") {
@@ -179,30 +177,16 @@ func runSSH(ctx context.Context, base *Config, path string, out io.Writer, recon
 		}
 	}
 
-	defer func() {
-		base.Username = cfg.Username
-		base.externalUsername = cfg.externalUsername
-		base.Password = cfg.Password
-		base.externalPassword = cfg.externalPassword
-		base.ATrustDomain = cfg.ATrustDomain
-		base.domainPinned = cfg.domainPinned
-		base.ATrustDeviceID = cfg.ATrustDeviceID
-		base.TopsecDeviceID = cfg.TopsecDeviceID
-		base.revision = cfg.revision
-		base.certificateConfirmed = cfg.certificateConfirmed
-		base.fingerprints, base.tunnelPins = cfg.fingerprints, cfg.tunnelPins
-		base.Listen = cfg.Listen
-	}()
 	timeout, _ := time.ParseDuration(cfg.Timeout)
 	setup, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	if cfg.Mode == "connect" || cfg.Mode == "plan" || cfg.session != nil {
-		hop, err := cfg.SSH.firstHop(setup)
+		hop, err := sshFirstHop(cfg.SSH, setup)
 		if err != nil {
 			return err
 		}
 		if hop == "" {
-			fmt.Fprintln(out, "SSH ProxyCommand 无法自动识别第一跳，请通过 network.tun_routes.exclude 排除实际出口 IP")
+			fmt.Fprintln(out, "SSH ProxyCommand 无法自动识别第一跳，请通过 network.routes.exclude 排除实际出口 IP")
 		} else {
 			ips, err := net.DefaultResolver.LookupNetIP(setup, "ip", hop)
 			if err != nil {
@@ -213,7 +197,7 @@ func runSSH(ctx context.Context, base *Config, path string, out io.Writer, recon
 					if err := cfg.session.protectEndpoint(ctx, ip); err != nil {
 						return err
 					}
-					cfg.sshFirstHop = append(cfg.sshFirstHop, ip.Unmap())
+					route.firstHop = append(route.firstHop, ip.Unmap())
 				}
 			}
 		}
@@ -221,8 +205,8 @@ func runSSH(ctx context.Context, base *Config, path string, out io.Writer, recon
 	return retrySSHPort(setup, func(addr string) error {
 		return sshForward(ctx, setup, cfg.SSH, addr, func(session context.Context) error {
 			stop()
-			cfg.Proxy = "socks5h://" + addr
-			return runConfigured(session, &cfg, path, out, reconnecting, ready)
+			route.proxy = "socks5h://" + addr
+			return route.run(session, cfg, path, out, reconnecting, ready)
 		})
 	})
 }
@@ -274,7 +258,7 @@ func sshForward(ctx, setup context.Context, opts SSHOptions, addr string, connec
 	process, stopProcess := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopProcess()
 	// Own a foreground process, even when the user's config enables multiplexing.
-	cmd, err := opts.command(process, "-N", "-T", "-o", "LogLevel=DEBUG1",
+	cmd, err := sshCommand(opts, process, "-N", "-T", "-o", "LogLevel=DEBUG1",
 		"-o", "BatchMode=yes", "-o", "ControlPath=none",
 		"-o", "GatewayPorts=no", "-o", "ExitOnForwardFailure=yes",
 		"-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",

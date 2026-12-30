@@ -6,6 +6,7 @@ import (
 
 	"uneasyconnect/internal/atrustspa"
 	"uneasyconnect/internal/client"
+	"uneasyconnect/internal/config"
 )
 
 // Only the active protocol and login method are part of the saved profile.
@@ -22,7 +23,7 @@ type loginDraft struct {
 	sources                    client.Sources
 }
 
-func (c *controller) takeSources(match func(string) bool) client.Sources {
+func (c *editorState) takeSources(match func(string) bool) client.Sources {
 	refs := client.Sources{}
 	for k, s := range c.file.Sources {
 		if match(k) {
@@ -33,7 +34,7 @@ func (c *controller) takeSources(match func(string) bool) client.Sources {
 	return refs
 }
 
-func (c *controller) restoreSources(refs client.Sources) {
+func (c *editorState) restoreSources(refs client.Sources) {
 	if len(refs) == 0 {
 		return
 	}
@@ -69,7 +70,7 @@ func (d *gatewayDrafts) switchSPAGateway(v *client.ATrustOptions, oldURL, newURL
 	v.SPACode = d.spaCodes[next]
 }
 
-func (c *controller) switchProtocol(next string) {
+func (c *editorState) switchProtocol(next string) {
 	v := &c.file.VPN
 	if v.Protocol == next {
 		return
@@ -104,9 +105,6 @@ func (c *controller) switchProtocol(next string) {
 			}
 		}
 	}
-	if next == "topsec" && c.file.Network.Mode == "unified_socks" {
-		c.file.Network.Mode = "socks"
-	}
 	if next == "atrust" {
 		d.switchSPAGateway(dst.VPN.ATrust, dst.VPN.Server, v.Server)
 	}
@@ -117,13 +115,25 @@ func (c *controller) switchProtocol(next string) {
 	if next == "atrust" && d.web && c.file.Network.Mode == "socks" {
 		c.file.Network.Mode = "web"
 	}
+	c.ensureAccessMode()
 	if previousMode != c.file.Network.Mode {
 		c.ensureSocksListen()
 	}
 	c.requireVerification()
 }
 
-func (c *controller) switchMethod(method, next string) {
+func (c *editorState) canSelectUnified() bool {
+	return c.external("vpn.protocol") || config.SupportsUnified(c.file.VPN.Protocol, c.file.LoginMethod())
+}
+
+func (c *editorState) ensureAccessMode() {
+	if c.file.Network.Mode == "unified_socks" && !c.external("network.mode") && !c.canSelectUnified() {
+		c.file.Network.Mode = "socks"
+		c.ensureSocksListen()
+	}
+}
+
+func (c *editorState) switchMethod(method, next string) {
 	v := &c.file.VPN
 	if c.drafts.methods == nil {
 		c.drafts.methods = map[string]loginDraft{}
@@ -137,20 +147,21 @@ func (c *controller) switchMethod(method, next string) {
 	v.Username, v.Password, v.ATrust.AuthDomain = d.username, d.password, d.domain
 	c.restoreSources(d.sources)
 	v.ATrust.LoginMethod = next
+	c.ensureAccessMode()
 	c.requireVerification()
 }
 
-func (c *controller) handoff() bool {
+func (c *editorState) handoff() bool {
 	a := c.file.VPN.ATrust
 	return a != nil && (a.LoginMethod == "one_key" || a.LoginMethod == "portal")
 }
 
-func (c *controller) verificationRequired() bool {
+func (c *editorState) verificationRequired() bool {
 	a := c.file.VPN.ATrust
 	return c.file.VPN.Topsec.RequiresVerification() || c.easyConnectCert() || a != nil && (a.LoginMethod == "cert" || c.handoff())
 }
 
-func (c *controller) requireVerification() bool {
+func (c *editorState) requireVerification() bool {
 	tls := &c.file.Connection.TLS
 	if c.verificationRequired() && !c.external("connection.tls.verify") && tls.Verify != nil && !*tls.Verify {
 		tls.Verify = nil
@@ -162,12 +173,12 @@ func (c *controller) requireVerification() bool {
 	return false
 }
 
-func (c *controller) easyConnectCert() bool {
+func (c *editorState) easyConnectCert() bool {
 	v := c.file.VPN
 	return v.Protocol == "easyconnect" && v.EasyConnect != nil && v.EasyConnect.LoginMethod == "cert"
 }
 
-func (c *controller) switchEasyConnectMethod(next string) {
+func (c *editorState) switchEasyConnectMethod(next string) {
 	v := &c.file.VPN
 	if (next == "cert") == c.easyConnectCert() {
 		return
@@ -179,10 +190,7 @@ func (c *controller) switchEasyConnectMethod(next string) {
 		refs := c.takeSources(func(k string) bool { return k == "vpn.username" || k == "vpn.password" })
 		c.drafts.methods["easyconnect/password"] = loginDraft{username: v.Username, password: v.Password, sources: refs}
 		v.Username, v.Password = "", ""
-		if c.file.Network.Mode == "unified_socks" && !c.external("network.mode") {
-			c.file.Network.Mode = "socks"
-			c.ensureSocksListen()
-		}
+
 	} else {
 		d := c.drafts.methods["easyconnect/password"]
 		v.Username, v.Password = d.username, d.password
@@ -190,12 +198,13 @@ func (c *controller) switchEasyConnectMethod(next string) {
 		delete(c.drafts.methods, "easyconnect/password")
 	}
 	v.EasyConnect.LoginMethod = next
+	c.ensureAccessMode()
 	c.requireVerification()
 }
 
 // Keep only active credentials in the saved file. The two certificate
 // methods share the same certificate selection but never share passwords.
-func (c *controller) switchTopsecMethod(method, next string) {
+func (c *editorState) switchTopsecMethod(method, next string) {
 	v := &c.file.VPN
 	if method == next {
 		return

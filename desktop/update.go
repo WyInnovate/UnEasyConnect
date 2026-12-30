@@ -169,12 +169,12 @@ type updateState struct {
 	checking, checkFailed, installing, installed bool
 }
 
-func (c *controller) watchUpdates() {
+func (c *updateManager) watchUpdates() {
 	if releaseVersion == "" {
 		return
 	}
 	c.checkUpdate()
-	c.app.AfterFunc(12*time.Hour, c.watchUpdates)
+	c.scope.AfterFunc(12*time.Hour, c.watchUpdates)
 }
 
 func (c *controller) checkAndShowUpdate() {
@@ -182,7 +182,7 @@ func (c *controller) checkAndShowUpdate() {
 	c.showUpdate()
 }
 
-func (c *controller) checkUpdate() {
+func (c *updateManager) checkUpdate() {
 	s := c.updates.GetUntracked()
 	if s.checking || s.installing || s.installed {
 		return
@@ -191,7 +191,7 @@ func (c *controller) checkUpdate() {
 	c.updates.Set(s)
 	go func() {
 		p, err := latestUpdate(c.updateContext)
-		c.app.Post(func() {
+		c.scope.Post(func() {
 			if err != nil {
 				s.checking = false
 				s.checkFailed = true
@@ -203,7 +203,7 @@ func (c *controller) checkUpdate() {
 	}()
 }
 
-func (c *controller) installUpdate() {
+func (c *updateManager) installUpdate() {
 	s := c.updates.GetUntracked()
 	if s.checking || s.installing || s.installed || s.pkg.name == "" || releaseVersion == "" {
 		return
@@ -217,11 +217,11 @@ func (c *controller) installUpdate() {
 	go func() {
 		err := s.pkg.install(ctx)
 		close(done)
-		c.app.Post(func() { c.finishUpdate(err) })
+		c.scope.Post(func() { c.finishUpdate(err) })
 	}()
 }
 
-func (c *controller) finishUpdate(err error) {
+func (c *updateManager) finishUpdate(err error) {
 	s := c.updates.GetUntracked()
 	s.installing = false
 	s.installed = err == nil
@@ -230,7 +230,9 @@ func (c *controller) finishUpdate(err error) {
 		s.message = err.Error()
 	}
 	c.updates.Set(s)
-	c.restartAfterUpdate()
+	if s.installed && c.onInstalled != nil {
+		c.onInstalled()
+	}
 }
 
 func (c *controller) restartAfterUpdate() {
@@ -263,7 +265,7 @@ func (c *controller) showUpdate() {
 			colors := ui.ColorsOf(cx)
 			s := c.updates.Get()
 			title, detail := "已是最新版", "当前版本 "+currentVersion()
-			var leading core.Node = ui.Icon(lucide.CircleCheck, 20, colors.Up)
+			var leading core.Node = tintedIcon(lucide.CircleCheck, 20, colors.Up)
 			actions := box("flex-row gap-2 justify-end", button("关闭", false, nil, cx.CloseWindow))
 			switch {
 			case s.checking:
@@ -271,20 +273,20 @@ func (c *controller) showUpdate() {
 				leading = ui.Spinner{Size: 18, LineWidth: 2, Tint: colors.Accent}
 			case s.installed:
 				title, detail = "已安装 "+s.pkg.tag, "正在重新启动 UnEasyConnect…"
-				leading = ui.Icon(lucide.CircleCheck, 20, colors.Up)
+				leading = tintedIcon(lucide.CircleCheck, 20, colors.Up)
 			case s.installing:
 				title, detail = s.message, "正在更新至 "+s.pkg.tag+"，安装完成后将自动重启应用。"
 				leading = ui.Spinner{Size: 18, LineWidth: 2, Tint: colors.Accent}
 			case s.checkFailed:
 				title = "检查失败，请检查网络后重试"
-				leading = ui.Icon(lucide.CircleAlert, 20, colors.Danger)
+				leading = tintedIcon(lucide.CircleAlert, 20, colors.Danger)
 				actions.Children = append(actions.Children, button("重试", true, nil, c.checkUpdate))
 			case s.message != "":
 				title, detail = s.message, "目标版本 "+s.pkg.tag
-				leading = ui.Icon(lucide.CircleAlert, 20, colors.Danger)
+				leading = tintedIcon(lucide.CircleAlert, 20, colors.Danger)
 			case s.pkg.tag != "":
 				title = "发现新版本 " + s.pkg.tag
-				leading = ui.Icon(lucide.CircleArrowDown, 20, colors.Accent)
+				leading = tintedIcon(lucide.CircleArrowDown, 20, colors.Accent)
 			}
 			if s.pkg.tag != "" && !s.checking && !s.checkFailed && !s.installing && !s.installed {
 				install := s.pkg.name != "" && releaseVersion != ""

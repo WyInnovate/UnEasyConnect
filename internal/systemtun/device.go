@@ -10,17 +10,20 @@ import (
 	"sync"
 
 	"golang.zx2c4.com/wireguard/tun"
+
+	"uneasyconnect/internal/protocol"
 )
 
 // Covers Darwin's four-byte prefix and Linux's ten-byte virtio header.
 const packetHeadroom = 16
 
-type PacketTunnel interface {
-	ReadPacket() ([]byte, error)
-	WritePacket([]byte) error
-	Close() error
-}
+type PacketTunnel = protocol.PacketTunnel
 type Session struct {
+	filterMu sync.RWMutex
+	active   *Plan
+	local    netip.Addr
+	created  map[netip.Prefix]bool
+	routes   routeIndex
 	Name     string
 	skipped  map[netip.Addr]string
 	device   tun.Device
@@ -45,12 +48,14 @@ func Open(ip netip.Addr, transport PacketTunnel, plan Plan) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	skipped, err := systemRoutes().apply(name, ip, plan)
+	created := make(map[netip.Prefix]bool)
+	ops := trackAdds(systemRoutes(), nil, created)
+	skipped, err := ops.apply(name, ip, plan)
 	if err != nil {
 		device.Close()
 		return nil, err
 	}
-	s := &Session{Name: name, skipped: skipped, device: device, tunnel: transport, done: make(chan struct{}), failures: make(chan error, 3)}
+	s := &Session{created: created, local: ip, routes: newRouteIndex(plan.Routes), Name: name, skipped: skipped, device: device, tunnel: transport, done: make(chan struct{}), failures: make(chan error, 3)}
 	s.dnsClose, err = configureDNS(name, plan)
 	if err != nil {
 		device.Close()
@@ -109,15 +114,16 @@ func Open(ip netip.Addr, transport PacketTunnel, plan Plan) (*Session, error) {
 	}()
 	go func() {
 		defer s.wg.Done()
+		buf := make([]byte, protocol.MaxPacketSize+packetHeadroom)
+		batch := make([][]byte, 1)
 		for {
-			p, err := transport.ReadPacket()
+			p, err := protocol.ReadPacketInto(transport, buf[packetHeadroom:])
 			if err != nil {
 				s.fail(err)
 				return
 			}
-			buf := make([]byte, len(p)+packetHeadroom)
-			copy(buf[packetHeadroom:], p)
-			if _, err = device.Write([][]byte{buf}, packetHeadroom); err != nil {
+			batch[0] = buf[:packetHeadroom+len(p)]
+			if _, err = device.Write(batch, packetHeadroom); err != nil {
 				s.fail(err)
 				return
 			}
@@ -152,7 +158,7 @@ func (s *Session) Close() error {
 
 // A utun also receives interface-local discovery traffic. Forward only packets
 // belonging to this VPN, never packets addressed to the virtual interface itself.
-func allowOutbound(p []byte, ip netip.Addr, routes []netip.Prefix) bool {
+func validOutbound(p []byte, ip netip.Addr) bool {
 	if len(p) < 20 || p[0]>>4 != 4 || int(p[0]&15)*4 < 20 || int(p[0]&15)*4 > len(p) || int(binary.BigEndian.Uint16(p[2:4])) != len(p) {
 		return false
 	}
@@ -161,6 +167,14 @@ func allowOutbound(p []byte, ip netip.Addr, routes []netip.Prefix) bool {
 	if src != ip || dst == ip || dst.IsMulticast() || dst.IsLoopback() || dst.IsUnspecified() {
 		return false
 	}
+	return true
+}
+
+func allowOutbound(p []byte, ip netip.Addr, routes []netip.Prefix) bool {
+	if !validOutbound(p, ip) {
+		return false
+	}
+	dst := netip.AddrFrom4([4]byte(p[16:20]))
 	for _, route := range routes {
 		if route.Contains(dst) {
 			return true
@@ -172,14 +186,19 @@ func allowOutbound(p []byte, ip netip.Addr, routes []netip.Prefix) bool {
 // The original gateway ACL may still allow a destination ceded to a peer.
 // Never let a dynamic grant reintroduce such an address on this interface.
 func (s *Session) allowPacket(packet []byte, self netip.Addr, plan Plan) bool {
-	if len(packet) < 20 {
+	s.filterMu.RLock()
+	defer s.filterMu.RUnlock()
+	if s.active != nil {
+		plan = *s.active
+	}
+	if !validOutbound(packet, self) {
 		return false
 	}
 	dst := netip.AddrFrom4([4]byte(packet[16:20]))
 	if s.skipped[dst] != "" {
 		return false
 	}
-	if allowOutbound(packet, self, plan.Routes) {
+	if s.routes.contains(dst) || s.routes == nil && plan.Contains(dst) {
 		return true
 	}
 	policy, ok := s.tunnel.(interface{ AllowsPacket([]byte) bool })
@@ -187,5 +206,5 @@ func (s *Session) allowPacket(packet []byte, self netip.Addr, plan Plan) bool {
 		slices.ContainsFunc(plan.Exclude, func(ip netip.Addr) bool { return ip.Unmap() == dst }) {
 		return false
 	}
-	return allowOutbound(packet, self, []netip.Prefix{netip.PrefixFrom(dst, 32)}) && policy.AllowsPacket(packet)
+	return policy.AllowsPacket(packet)
 }
