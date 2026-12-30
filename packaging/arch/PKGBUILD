@@ -1,13 +1,16 @@
 # 本地打包用 PKGBUILD，仅重打包上游 Linux 桌面版预编译二进制，不提交 AUR。
 pkgname=uneasyconnect-desktop-bin
-pkgver=0.9.1
+pkgver=0.9.2
 pkgrel=1
-pkgdesc='UnEasyConnect 桌面版（上游预编译二进制，SOCKS5 用法，不包含 TUN 所需依赖）'
+pkgdesc='UnEasyConnect 桌面版（上游预编译二进制，支持 TUN 与 SOCKS5）'
 arch=('x86_64')
 url='https://github.com/NemoAlex/UnEasyConnect'
 license=('AGPL-3.0-or-later')
-depends=('gtk4' 'cairo' 'pango' 'glib2' 'libsoup3' 'libxtst' 'libxss')
-optdepends=('xdg-utils: 在浏览器中打开登录页和发布页')
+depends=('gtk4' 'cairo' 'pango' 'glib2' 'libsoup3' 'libxtst' 'libxss' 'polkit' 'iproute2')
+optdepends=(
+  'xdg-utils: 在浏览器中打开登录页和发布页'
+  'systemd: 自动配置系统 DNS 或使用域名映射（systemd-resolved、resolvectl）'
+)
 provides=('uneasyconnect-desktop')
 conflicts=('uneasyconnect-desktop')
 options=('!strip' '!debug')
@@ -18,7 +21,7 @@ source=(
   'LICENSE'
 )
 sha256sums=(
-  '74e239987ef6c8c5db36c025fe67dd4eae9a0da4845267e3efd534f185ed5664'
+  '57620e84fab8454e35be5d6372e4e0fa83a079ff1be7605d74e1e73ab8f26920'
   'cbdc62c09185a386bb25718cdcf975a4fbe3c545e086cb4a72035908153aa45a'
   'c57fffbef876b849c6176c93a0ba28970a61ea004b5060ec3ed9af3c15a5dbca'
   '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef'
