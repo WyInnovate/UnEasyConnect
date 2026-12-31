@@ -45,6 +45,10 @@ func (c *controller) resetRules() {
 }
 
 func (c *controller) showRules() {
+	if c.file.VPN.Protocol == "ssh" {
+		c.tab.Set("分流规则")
+		return
+	}
 	switch c.file.Network.Mode {
 	case "tun", "unified_socks":
 		c.tab.Set("分流规则")
@@ -122,13 +126,17 @@ func (l listEditor) changed(rebuild bool) {
 	}
 }
 func (l listEditor) group(form *ui.FormSection, count int, add func(), remove func(int), fields func(int) core.Node) {
-	addID := "添加" + l.title
+	actionTitle := l.title
+	if strings.HasPrefix(actionTitle, "VPN ") {
+		actionTitle = " " + actionTitle
+	}
+	addID := "添加" + actionTitle
 	form.Children = append(form.Children, ui.FormRow{Title: l.title, Control: ui.Button{
 		Text: "添加", Label: addID, TestID: addID, Icon: lucide.Plus, IconSize: 14, Variant: ui.ButtonGhost, Disabled: l.disabled,
 		OnPress: func() { add(); l.changed(true) },
 	}})
 	for i := 0; i < count; i++ {
-		id := fmt.Sprintf("删除%s%d", l.title, i+1)
+		id := fmt.Sprintf("删除%s%d", actionTitle, i+1)
 		form.Children = append(form.Children, box("px-3 py-2 flex-row items-center gap-2", fields(i), ui.Button{
 			Label: id, TestID: id, Icon: lucide.Minus, IconSize: 16, Variant: ui.ButtonGhost, Disabled: l.disabled,
 			OnPress: func() { remove(i); l.changed(true) },
@@ -208,8 +216,58 @@ func (c *controller) hostList(form *ui.FormSection) {
 
 func (c *controller) rules() []ui.FormSection {
 	n := &c.file.Network
+	sections := c.routeSections()
+	hostsForm := ui.FormSection{Title: "静态域名映射"}
+	if _, external := c.file.Sources["network.hosts"]; external {
+		hostsForm.Children = append(hostsForm.Children, yamlRow("域名映射"))
+	} else {
+		c.hostList(&hostsForm)
+		for _, name := range slices.Sorted(maps.Keys(n.Hosts)) {
+			if _, ok := c.file.Sources["network.hosts."+name]; ok {
+				hostsForm.Children = append(hostsForm.Children, yamlRow(name))
+			}
+		}
+	}
+	hostsForm.Footer = "映射优先于 DNS，禁用 DNS 后仍然生效。可在域名栏批量粘贴「域名=IP」。"
+	if n.Mode == "unified_socks" {
+		hostsForm.Footer = "静态映射优先于 DNS，目标 IP 和端口仍须获得 VPN 服务器授权。可在域名栏批量粘贴「域名=IP」。"
+	}
+	if c.file.VPN.Protocol == "ssh" {
+		hostsForm.Footer = "静态映射优先，映射后的 IP 和端口也必须符合分流规则。"
+	}
+	return append(sections, hostsForm)
+}
+
+func (c *controller) routeSections() []ui.FormSection {
+	n := &c.file.Network
 	draft := &c.rulesDraft
 	var sections []ui.FormSection
+	if c.file.VPN.Protocol == "ssh" {
+		r := &n.Routes
+		form := ui.FormSection{Title: "SSH 分流规则", Footer: "域名交给 SSH 服务器解析。排除网段仅适用于 IP 和静态映射。TUN 按地址接管流量，未获准的端口和 UDP 会被拒绝。"}
+		if c.external("network.routes.mode") {
+			form.Children = append(form.Children, yamlRow("路由模式"))
+		} else {
+			if r.Mode == "" && n.Mode == "socks" {
+				r.Mode = "global"
+			}
+			form.Children = append(form.Children, c.choices("路由模式", &r.Mode, "manual", "自定义", "global", "全局代理"))
+			if r.Mode == "manual" {
+				if c.external("network.routes.include") {
+					form.Children = append(form.Children, yamlRow("包含目标"))
+				} else {
+					c.list("包含目标").rows(&form, "10.0.0.0/8、*.corp.example 或 db.example:3306", &draft.include, true)
+				}
+			}
+		}
+		if c.external("network.routes.exclude") {
+			form.Children = append(form.Children, yamlRow("排除地址"))
+		} else {
+			c.list("排除地址").rows(&form, "IPv4 地址或网段", &draft.exclude, false)
+		}
+		sections = append(sections, form)
+		return sections
+	}
 	if n.Mode == "tun" || n.Mode == "unified_socks" {
 		routeForm := ui.FormSection{Title: "流量分流"}
 		r := &n.Routes
@@ -219,22 +277,22 @@ func (c *controller) rules() []ui.FormSection {
 		if c.external("network.routes.mode") {
 			routeForm.Children = append(routeForm.Children, yamlRow("路由模式"))
 		} else {
-			routeForm.Children = append(routeForm.Children, c.choices("路由模式", &r.Mode, "auto", "网关下发", "global", "全局代理", "manual", "自定义"))
-			hint := "采用网关下发的网段和旁路规则。"
+			routeForm.Children = append(routeForm.Children, c.choices("路由模式", &r.Mode, "auto", "VPN 服务器下发", "global", "全局代理", "manual", "自定义"))
+			hint := "采用 VPN 服务器下发的网段和旁路规则。"
 			switch r.Mode {
 			case "global":
-				hint = "除排除地址外，所有 IPv4 流量都尝试通过 VPN，仍需网关授权。"
+				hint = "除排除地址外，所有 IPv4 流量都尝试通过 VPN，仍需 VPN 服务器授权。"
 			case "manual":
 				hint = "仅使用指定网段，VPN DNS 单独配置。"
 			}
 			if n.Mode == "unified_socks" {
 				switch r.Mode {
 				case "global":
-					hint = "所有发往统一代理的 IPv4 TCP 请求都参与匹配，仍需网关授权。"
+					hint = "所有发往 SOCKS5共享端口的 IPv4 TCP 请求都参与匹配，仍需 VPN 服务器授权。"
 				case "manual":
-					hint = "仅匹配指定网段内的 IPv4 地址，仍需网关授权。VPN DNS 单独配置。"
+					hint = "仅匹配指定网段内的 IPv4 地址，仍需 VPN 服务器授权。VPN DNS 单独配置。"
 				default:
-					hint = "根据网关下发的域名、IP 网段和 TCP 端口自动匹配连接。"
+					hint = "根据 VPN 服务器下发的域名、IP 网段和 TCP 端口自动匹配连接。"
 				}
 				routeForm.Footer = "排除地址不使用此连接。没有匹配的连接时，代理会拒绝请求，不会直连。"
 			} else {
@@ -265,7 +323,7 @@ func (c *controller) rules() []ui.FormSection {
 		dnsForm.Children = append(dnsForm.Children, yamlRow("DNS 模式"))
 	} else {
 		dnsForm.Children = append(dnsForm.Children, c.choices("DNS 模式", &d.Mode, "auto", "自动", "manual", "手动", "disabled", "禁用"))
-		hint := "使用网关下发的 DNS 服务器解析域名。"
+		hint := "使用 VPN 服务器下发的 DNS 服务器解析域名。"
 		switch d.Mode {
 		case "manual":
 			hint = "通过 VPN 查询下方指定的 DNS 服务器。"
@@ -293,20 +351,5 @@ func (c *controller) rules() []ui.FormSection {
 		}
 	}
 	sections = append(sections, dnsForm)
-	hostsForm := ui.FormSection{Title: "静态域名映射"}
-	if _, external := c.file.Sources["network.hosts"]; external {
-		hostsForm.Children = append(hostsForm.Children, yamlRow("域名映射"))
-	} else {
-		c.hostList(&hostsForm)
-		for _, name := range slices.Sorted(maps.Keys(n.Hosts)) {
-			if _, ok := c.file.Sources["network.hosts."+name]; ok {
-				hostsForm.Children = append(hostsForm.Children, yamlRow(name))
-			}
-		}
-	}
-	hostsForm.Footer = "映射优先于 DNS，禁用 DNS 后仍然生效。可在域名栏批量粘贴「域名=IP」。"
-	if n.Mode == "unified_socks" {
-		hostsForm.Footer = "静态映射优先于 DNS，目标 IP 和端口仍须获得网关授权。可在域名栏批量粘贴「域名=IP」。"
-	}
-	return append(sections, hostsForm)
+	return sections
 }

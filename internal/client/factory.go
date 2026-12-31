@@ -18,10 +18,11 @@ import (
 	"uneasyconnect/internal/topsec"
 )
 
-// outboundPath is owned by one attempt. An SSH listener and its first
+// outboundPath is owned by one attempt. An SSH dialer and its first
 // hop never overwrite the configured proxy or survive into the next retry.
 type outboundPath struct {
 	proxy    string
+	ssh      protocol.Dialer
 	firstHop []netip.Addr
 }
 
@@ -37,7 +38,9 @@ func (route outboundPath) run(ctx context.Context, cfg *Config, configPath strin
 		}
 	}
 	var d protocol.Dialer
-	if cfg.Outbound == "direct" {
+	if route.ssh != nil {
+		d = route.ssh
+	} else if cfg.Outbound == "direct" {
 		d = cfg.session.dialer(timeout)
 	} else {
 		proxyDialer, err := socks5.New(route.proxy, timeout)
@@ -74,7 +77,7 @@ func (route outboundPath) run(ctx context.Context, cfg *Config, configPath strin
 	opts.HID = cfg.EasyConnectHID
 	opts.CertificateLogin = cfg.CertLogin
 	if cfg.Insecure {
-		fmt.Fprintln(os.Stderr, "Gateway TLS certificate verification disabled (connection.tls.verify: false).")
+		fmt.Fprintln(os.Stderr, "VPN server TLS certificate verification disabled (connection.tls.verify: false).")
 	}
 	if cfg.Protocol == "topsec" && cfg.Mode == "probe" {
 		c, err := topsec.NewWithMethod(opts, cfg.TopsecMethod)
@@ -167,6 +170,15 @@ func newATrustClient(ctx context.Context, cfg *Config, configPath string, opts p
 	ac, err := atrust.New(opts, cfg.ATrustDomain, id)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Mode != "probe" && !opts.Insecure {
+		var mgr *Manager
+		if cfg.session != nil {
+			mgr = cfg.session.manager
+		}
+		ac.SetCookieStoreFactory(func(user, domain, method string) atrust.CookieStore {
+			return openATrustCookieStore(mgr, configPath, opts.Server, id, user, domain, method)
+		})
 	}
 	if cfg.spaAddress != "" {
 		if err := cfg.enableSPA(ac, configPath, id, cfg.Mode == "probe"); err != nil {

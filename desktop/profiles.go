@@ -15,6 +15,8 @@ import (
 
 func (c *controller) initProfiles(dir string) {
 	c.dir = dir
+	c.profileOrder = core.NewPersisted(c.app, "profileOrder", profileOrder{}, core.PersistOptions{})
+	c.orderedPaths = core.NewMemoFunc(c.app, c.sortedProfilePaths, slices.Equal[[]string])
 	c.manager.GatewaySettingsPath = filepath.Join(dir, "settings", "network.yaml")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		c.setNotice(noticeError, err.Error())
@@ -30,6 +32,7 @@ func (c *controller) initProfiles(dir string) {
 			c.paths = append(c.paths, filepath.Join(dir, e.Name()))
 		}
 	}
+	c.restoreProfileOrder()
 	last, _ := c.app.Storage().GetItem("profilePath")
 	if last != "" && !slices.Contains(c.paths, last) && filepath.Dir(last) != dir {
 		// Bring the old single-profile installation into the library once.
@@ -100,9 +103,9 @@ func (c *controller) selectFile(path string, f client.ProfileFile) {
 	c.clearNotice()
 	if c.requireVerification() {
 		c.dirty = true
-		c.setNotice(noticeWarn, "当前登录方式必须验证网关身份，已开启验证，请保存配置")
+		c.setNotice(noticeWarn, "当前登录方式必须验证 VPN 服务器身份，已开启验证，请保存配置")
 	}
-	c.tab.Set("VPN 网关")
+	c.tab.Set("VPN 服务器")
 	c.resetRules()
 	if !c.dirty {
 		c.app.Storage().SetItem("profilePath", path)
@@ -125,6 +128,7 @@ func (c *controller) add(name string, f client.ProfileFile) {
 	c.paths = append(c.paths, path)
 	c.app.Storage().SetItem("name:"+path, name)
 	c.selectFile(path, f)
+	c.recordProfileActivity(path)
 }
 
 func (c *controller) importFile(path string) {
@@ -154,7 +158,7 @@ func (c *controller) importFile(path string) {
 	// The CLI's example files can be imported before credentials are filled in.
 	if len(f.Sources) > 0 || !f.VPN.Topsec.PasswordLogin() || f.VPN.ATrust.BrowserLogin() || (f.VPN.ATrust != nil && (f.VPN.ATrust.LoginMethod == "cert" || f.VPN.ATrust.LoginMethod == "qrcode")) || f.VPN.Username != "" && (f.VPN.Password != "" || (f.VPN.ATrust != nil && f.VPN.ATrust.LoginMethod == "sms")) {
 		if c.save() && len(f.Sources) > 0 {
-			c.setNotice(noticeWarn, "此配置使用外部来源。检测或连接前请核对网关、文件和命令。")
+			c.setNotice(noticeWarn, "此配置使用外部来源。检测或连接前请核对 VPN 服务器、文件和命令。")
 		}
 	}
 }
@@ -169,16 +173,18 @@ func (c *controller) remove(path string) bool {
 			return false
 		}
 	}
-	for _, suffix := range []string{".topsec-device-id", ".atrust-device-id", client.SPAStoreSuffix} {
+	for _, suffix := range []string{".topsec-device-id", ".atrust-device-id", client.SPAStoreSuffix, client.ATrustCookieStoreSuffix} {
 		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
 			c.log(path, err.Error())
 		}
 	}
+	c.manager.ClearATrustCookies(path)
 	c.closeSessionError(path)
 	delete(c.history, path)
 	delete(c.reports, path)
 	c.app.Storage().RemoveItem("name:" + path)
 	c.paths = slices.DeleteFunc(c.paths, func(p string) bool { return p == path })
+	c.forgetProfileOrder(path)
 	if last, _ := c.app.Storage().GetItem("profilePath"); last == path {
 		c.app.Storage().RemoveItem("profilePath")
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"uneasyconnect/internal/atrustref/log"
+	diag "uneasyconnect/internal/diagnostic"
 )
 
 type PasswordLogin struct {
@@ -79,6 +80,11 @@ func (s *Session) primaryStep(path string, payload map[string]any) (int, error) 
 	if r.Code == nil {
 		return 0, fmt.Errorf("aTrust %s 缺少结果码", path)
 	}
+	if path == "auth/psw" {
+		_, submitted := payload["graphCheckCode"]
+		diag.Printf(s.ctx, "atrust.password captcha_submitted=%t captcha_required=%t reused=%t report_env=%t next=%s",
+			submitted, r.Data.GraphCheckCodeEnable == 1, *r.Code == alreadyLoggedIn, bool(r.Data.Env.Need), diag.Endpoint(r.Data.NextService))
+	}
 	if *r.Code == alreadyLoggedIn {
 		s.reusedLogin = true
 		s.nextStep = authStep{}
@@ -92,7 +98,7 @@ func (s *Session) primaryStep(path string, payload map[string]any) (int, error) 
 	}
 	if *r.Code != 0 {
 		if path == "auth/psw" && *r.Code == 75500000 && (strings.Contains(r.Message, "设备授权") || strings.Contains(r.Message, "接入授权") || strings.Contains(strings.ToLower(r.Message), "license")) {
-			return 0, fmt.Errorf("aTrust 网关提示设备授权异常（75500000），请管理员核对接入授权状态及并发数")
+			return 0, fmt.Errorf("aTrust VPN 服务器提示设备授权异常（75500000），请管理员核对接入授权状态及并发数")
 		}
 		return 0, fmt.Errorf("aTrust %s failed with code %d: %s", path, *r.Code, r.Message)
 	}
