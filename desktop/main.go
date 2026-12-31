@@ -81,6 +81,8 @@ type controller struct {
 	manager                        client.Manager
 	dir, pendingDelete, dialogPath string
 	paths                          []string
+	profileOrder                   *core.Persisted[profileOrder]
+	orderedPaths                   *core.Memo[[]string]
 	dialog                         *core.Signal[string]
 	refresh                        *core.Signal[int]
 	overview                       *core.Signal[bool]
@@ -475,6 +477,9 @@ func (c *controller) prepareEditor() bool {
 			}
 			c.file.Connection.Timeout = seconds + "s"
 		}
+	}
+	if c.file.VPN.Protocol == "ssh" {
+		return true
 	}
 	if c.external("connection.transport", "connection.use_proxy", "connection.proxy_url") {
 		return true

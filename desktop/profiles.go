@@ -15,6 +15,8 @@ import (
 
 func (c *controller) initProfiles(dir string) {
 	c.dir = dir
+	c.profileOrder = core.NewPersisted(c.app, "profileOrder", profileOrder{}, core.PersistOptions{})
+	c.orderedPaths = core.NewMemoFunc(c.app, c.sortedProfilePaths, slices.Equal[[]string])
 	c.manager.GatewaySettingsPath = filepath.Join(dir, "settings", "network.yaml")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		c.setNotice(noticeError, err.Error())
@@ -30,6 +32,7 @@ func (c *controller) initProfiles(dir string) {
 			c.paths = append(c.paths, filepath.Join(dir, e.Name()))
 		}
 	}
+	c.restoreProfileOrder()
 	last, _ := c.app.Storage().GetItem("profilePath")
 	if last != "" && !slices.Contains(c.paths, last) && filepath.Dir(last) != dir {
 		// Bring the old single-profile installation into the library once.
@@ -125,6 +128,7 @@ func (c *controller) add(name string, f client.ProfileFile) {
 	c.paths = append(c.paths, path)
 	c.app.Storage().SetItem("name:"+path, name)
 	c.selectFile(path, f)
+	c.recordProfileActivity(path)
 }
 
 func (c *controller) importFile(path string) {
@@ -169,16 +173,18 @@ func (c *controller) remove(path string) bool {
 			return false
 		}
 	}
-	for _, suffix := range []string{".topsec-device-id", ".atrust-device-id", client.SPAStoreSuffix} {
+	for _, suffix := range []string{".topsec-device-id", ".atrust-device-id", client.SPAStoreSuffix, client.ATrustCookieStoreSuffix} {
 		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
 			c.log(path, err.Error())
 		}
 	}
+	c.manager.ClearATrustCookies(path)
 	c.closeSessionError(path)
 	delete(c.history, path)
 	delete(c.reports, path)
 	c.app.Storage().RemoveItem("name:" + path)
 	c.paths = slices.DeleteFunc(c.paths, func(p string) bool { return p == path })
+	c.forgetProfileOrder(path)
 	if last, _ := c.app.Storage().GetItem("profilePath"); last == path {
 		c.app.Storage().RemoveItem("profilePath")
 	}

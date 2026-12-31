@@ -63,6 +63,7 @@ func (c *controller) sidebarContent(cx *core.Scope, summaries func() map[string]
 	search := core.NewSignal(cx, "")
 	showSearch := core.NewSignal(cx, false)
 	searchRef := &core.Ref{}
+	sortRef := &core.Ref{}
 	colors := ui.ColorsOf(cx)
 	toggleSearch := func() {
 		next := !showSearch.GetUntracked()
@@ -82,6 +83,17 @@ func (c *controller) sidebarContent(cx *core.Scope, summaries func() map[string]
 		}
 	})
 	sectionActions := box("flex-row items-center gap-0.5",
+		ui.Tooltip{Text: "配置排序", Trigger: ui.Button{
+			Label: "配置排序", TestID: "配置排序", Icon: lucide.ArrowUpDown, IconSize: 14, Side: 24,
+			Variant: ui.ButtonGhost, Tint: colors.Muted, Ref: sortRef,
+			OnPress: func() {
+				sortRef.Measure(func(_, page core.Bounds, ok bool) {
+					if ok {
+						c.profileSortMenu(cx, core.Point{X: page.Origin.X, Y: page.Origin.Y + page.Size.Height})
+					}
+				})
+			},
+		}},
 		ui.Tooltip{Text: "搜索配置", Trigger: ui.Button{
 			Label: "切换搜索", TestID: "切换搜索", Icon: lucide.Search, IconSize: 14, Side: 24, Variant: ui.ButtonGhost,
 			Tint: func() core.Color {
@@ -207,7 +219,7 @@ func (c *controller) sidebarContent(cx *core.Scope, summaries func() map[string]
 					query = strings.TrimSpace(strings.ToLower(search.Get()))
 				}
 				profiles := ui.SidebarSection{}
-				for _, path := range c.paths {
+				for _, path := range c.orderedPaths.Get() {
 					name := c.name(path)
 					if query != "" && !strings.Contains(strings.ToLower(name), query) {
 						continue
@@ -405,7 +417,7 @@ func (c *controller) modal(cx *core.Scope) core.Node {
 			name = c.name(path) + " 副本"
 		}
 		warning := core.NewSignal(cx, "")
-		protocol, mode := core.NewSignal(cx, "easyconnect"), core.NewSignal(cx, "socks")
+		protocol, mode := core.NewSignal(cx, "easyconnect"), core.NewSignal(cx, "tun")
 		submit := func() {
 			name = strings.TrimSpace(name)
 			except := ""
@@ -438,6 +450,10 @@ func (c *controller) modal(cx *core.Scope) core.Node {
 				f.VPN.Protocol = protocol.Get()
 				f.Network.Mode = mode.Get()
 				f.Network.DNS.Mode = defaultDNSMode(f.Network.Mode)
+				if f.VPN.Protocol == "ssh" {
+					f.Network.DNS.Mode = "disabled"
+					f.Network.Routes.Mode = "manual"
+				}
 				if f.Network.Mode == "socks" {
 					f.Network.SocksListen = "127.0.0.1:1081"
 				}
@@ -453,18 +469,18 @@ func (c *controller) modal(cx *core.Scope) core.Node {
 			OnSubmit: func(s string) { name = s; submit() },
 		})
 		if kind == "新建配置" {
-			panel.Style.Width = core.Pt(488)
+			panel.Style.Width = core.Pt(550)
 			panel.Children = append(panel.Children, section(
 				choiceRow("VPN 类型", protocol.Get, func(p string) {
 					protocol.Set(p)
 					if !config.SupportsUnified(p, "") && mode.Get() == "unified_socks" {
 						mode.Set("socks")
 					}
-				}, nil, "easyconnect", "EasyConnect", "atrust", "aTrust", "topsec", "TopSAP"),
+				}, nil, "easyconnect", "EasyConnect", "atrust", "aTrust", "topsec", "TopSAP", "ssh", "SSH 隧道"),
 				core.Dynamic(func(*core.Scope) core.Node {
 					return choiceRow("接入模式", mode.Get, mode.Set, nil, accessModes(config.SupportsUnified(protocol.Get(), ""))...)
 				}),
-				core.Dynamic(func(*core.Scope) core.Node { return accessModeHint(mode.Get()) })))
+				core.Dynamic(func(*core.Scope) core.Node { return protocolAccessHint(protocol.Get(), mode.Get()) })))
 		}
 		panel.Children = append(panel.Children, dialogWarning(cx, warning))
 		panel.Footer = []core.Node{cancel, button("确定", true, nil, submit)}

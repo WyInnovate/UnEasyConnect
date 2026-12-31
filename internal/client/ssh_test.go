@@ -2,22 +2,75 @@ package client
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
-	"errors"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
+
+const commonSSHConfig = `Host *
+ ServerAliveInterval 30
+ UseKeychain yes
+ HostkeyAlgorithms +ssh-rsa
+ PubkeyAcceptedAlgorithms +ssh-rsa
+ IgnoreUnknown UseKeychain
+ ControlPath "~/private path/%r@%h:%p"
+ SendEnv LANG LC_*
+ SetEnv PRIVATE=hidden-value
+Host unused
+ ProxyCommand unused-command
+`
+
+func TestSSHConfigDebugLogin(t *testing.T) {
+	port, pin, _ := sshEcho(t, nil)
+	file := writeConfig(t, commonSSHConfig+fmt.Sprintf(`Host office
+ HostName 127.0.0.1
+ User tester
+ Port %d
+ PreferredAuthentications password
+ IdentityFile nonexistent
+`, port))
+	path := writeConfig(t, fmt.Sprintf(`vpn: {protocol: ssh, server: office, password: pass}
+connection:
+  ssh: {config_file: '%s', fingerprint: '%s'}
+network: {mode: socks, routes: {mode: manual, include: ['10.3.0.7']}}
+`, file, pin))
+	logFile := filepath.Join(t.TempDir(), "debug.log")
+	if err := Run(t.Context(), []string{"debug", "login", "-config", path, "-debug-log", logFile}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := strings.ToLower(string(data))
+	for _, name := range []string{"usekeychain", "controlpath"} {
+		if strings.Count(log, name) != 1 {
+			t.Errorf("expected one diagnostic for %s: %s", name, log)
+		}
+	}
+	for _, secret := range []string{"private path", "hidden-value", "unused-command", "sendenv", "setenv", strings.ToLower(file)} {
+		if strings.Contains(log, secret) {
+			t.Error("unexpected value or silent directive in diagnostics")
+		}
+	}
+}
 
 func TestSSHConfig(t *testing.T) {
 	base := minimalConfig + "connection:\n  transport: ssh\n"
@@ -26,24 +79,65 @@ func TestSSHConfig(t *testing.T) {
 			t.Errorf("accepted %s", bad)
 		}
 	}
-	path := writeConfig(t, base+"  ssh: {host: test, config_file: config, executable: missing-uec-ssh-test}")
+	path := writeConfig(t, base+"  ssh: {host: test, config_file: config}")
 	cfg, err := loadConfig(path)
 	if err != nil || cfg.Outbound != "ssh" || cfg.SSH.ConfigFile != filepath.Join(filepath.Dir(path), "config") {
 		t.Fatal(err)
 	}
-	err = connect(t.Context(), cfg, path, io.Discard, nil)
-	if err == nil || !strings.Contains(err.Error(), "OpenSSH") || retrySession(err) {
-		t.Fatalf("missing ssh: %v", err)
+	if _, err = loadConfig(writeConfig(t, base+"  ssh: {host: test, executable: ssh}")); err == nil || !strings.Contains(err.Error(), "executable") {
+		t.Fatalf("legacy executable: %v", err)
 	}
 }
 
-// Run the actual OpenSSH client through a jump alias to a TLS probe. The test
-// server accepts only two fixed loopback targets, never arbitrary forwarding.
-func TestOpenSSHJumpProbe(t *testing.T) {
-	if _, err := exec.LookPath("ssh"); err != nil {
-		t.Skip("OpenSSH unavailable")
+func TestSSHHostKeyFailureBeforeAuth(t *testing.T) {
+	var auth atomic.Int32
+	port, _, _ := sshEchoWithAuth(t, nil, func(string) { auth.Add(1) })
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	ed, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key  any
+		want string
+	}{
+		{ed, "与 known_hosts 不匹配"},
+		{&ec.PublicKey, "未提供与 known_hosts 记录匹配的主机公钥类型"},
+	} {
+		key, err := ssh.NewPublicKey(tc.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := SSHOptions{
+			Host: "127.0.0.1", Port: fmt.Sprint(port), ConfigFile: writeConfig(t, "ConnectionAttempts 3\n"),
+			KnownHostsFile: writeConfig(t, knownhosts.Line([]string{address}, key)+"\n"),
+		}
+		cfg := Config{Protocol: "ssh", Mode: "login", Timeout: "5s", SSH: opts, connectionState: connectionState{Username: "tester", Password: "pass"}}
+		err = runSSH(t.Context(), &cfg, "", io.Discard, false, func() {})
+		if err == nil || !strings.Contains(err.Error(), tc.want) || retrySession(err) || auth.Load() != 0 {
+			t.Fatalf("expected %s before authentication, got %v, auth attempts %d", tc.want, err, auth.Load())
+		}
+	}
+}
+
+func TestBuiltinSSHJumpProbe(t *testing.T) {
+	relayAlive := make(chan struct{})
+	confirmAlive := sync.OnceFunc(func() { close(relayAlive) })
 	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Keep the forwarded connection idle until the intermediate hop
+		// has sent a real SSH keepalive request.
+		select {
+		case <-relayAlive:
+		case <-r.Context().Done():
+			return
+		case <-time.After(4 * time.Second):
+			t.Error("missing SSH keepalive on relay")
+			return
+		}
 		fmt.Fprintf(w, "<Auth><TwfID>session-1</TwfID><RSA_ENCRYPT_KEY>%s</RSA_ENCRYPT_KEY></Auth>", strings.Repeat("F", 256))
 	}))
 	defer gateway.Close()
@@ -62,10 +156,19 @@ func TestOpenSSHJumpProbe(t *testing.T) {
 	}
 	server := &ssh.ServerConfig{NoClientAuth: true}
 	server.AddHostKey(signer)
+	// Go normally negotiates ECDSA ahead of Ed25519. Only the first
+	// hop has a trusted ECDSA key, the other two have trusted Ed25519.
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecSigner, err := ssh.NewSignerFromKey(ec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.AddHostKey(ecSigner)
 	var hops, active atomic.Int32
 	var dropped atomic.Bool
-	var block atomic.Bool
-	greeted := make(chan struct{})
 	go func() {
 		for {
 			conn, e := ln.Accept()
@@ -79,19 +182,19 @@ func TestOpenSSHJumpProbe(t *testing.T) {
 				if !dropped.Swap(true) {
 					return
 				}
-				if block.Swap(false) {
-					select {
-					case <-greeted:
-					case <-time.After(2 * time.Second):
-						return
-					}
-				}
 				sc, chans, reqs, e := ssh.NewServerConn(conn, server)
 				if e != nil {
 					return
 				}
 				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
+				go func() {
+					for req := range reqs {
+						if req.Type == "keepalive@openssh.com" && req.WantReply && sc.User() == "relay" {
+							confirmAlive()
+						}
+						req.Reply(false, nil)
+					}
+				}()
 				for ch := range chans {
 					var dest struct {
 						Host       string
@@ -127,7 +230,25 @@ func TestOpenSSHJumpProbe(t *testing.T) {
 			}()
 		}
 	}()
-	file := writeConfig(t, fmt.Sprintf(`Host exit-test
+	port := ln.Addr().(*net.TCPAddr).Port
+	var known strings.Builder
+	for _, host := range []string{"127.0.0.1", "relay.invalid", "exit.invalid"} {
+		address := fmt.Sprintf("[%s]:%d", host, port)
+		key := signer.PublicKey()
+		if host == "127.0.0.1" {
+			key = ecSigner.PublicKey()
+		} else if host == "relay.invalid" {
+			address = knownhosts.HashHostname(address)
+		}
+		fmt.Fprintf(&known, "%s %s %s\n", address, key.Type(), base64.StdEncoding.EncodeToString(key.Marshal()))
+	}
+	hosts := writeConfig(t, known.String())
+	t.Setenv("PATH", "")
+
+	file := writeConfig(t, `Host relay-test
+ User relay
+ ServerAliveInterval 1
+`+commonSSHConfig+fmt.Sprintf(`Host exit-test
  HostName exit.invalid
  ProxyJump jump-test,relay-test
 Host relay-test
@@ -136,16 +257,13 @@ Host *
  HostName 127.0.0.1
  Port %d
  BatchMode yes
- StrictHostKeyChecking no
- UserKnownHostsFile /dev/null
+ IdentityFile none
+ UserKnownHostsFile "%s"
  IdentityAgent none
-`, ln.Addr().(*net.TCPAddr).Port))
+`, port, hosts))
 	opts := SSHOptions{Host: "exit-test", ConfigFile: file}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if hop, err := sshFirstHop(opts, ctx); err != nil || hop != "127.0.0.1" {
-		t.Fatalf("first hop %s: %v", hop, err)
-	}
 	cfg := Config{SSH: opts, Outbound: "ssh", Protocol: "easyconnect", Mode: "probe", Server: gateway.URL, Timeout: "5s", Insecure: true}
 	attempts := 0
 	err = superviseSessions(ctx, true, io.Discard, func(ctx context.Context, reconnecting bool, ready func()) error {
@@ -167,79 +285,23 @@ Host *
 	if attempts != 2 || hops.Load() != 3 || active.Load() != 0 {
 		t.Fatalf("forwarded %d, active %d", hops.Load(), active.Load())
 	}
-
-	// Delay SSH authentication until the competing listener has successfully
-	// answered a SOCKS greeting. Never hand that listener to the VPN client.
-	block.Store(true)
-	tries := 0
-	err = retrySSHPort(ctx, func(addr string) error {
-		tries++
-		if tries == 1 {
-			other, err := net.Listen("tcp4", addr)
-			if err != nil {
-				return err
-			}
-			defer other.Close()
-			go func() {
-				c, err := other.Accept()
-				if err != nil {
-					return
-				}
-				defer c.Close()
-				c.SetDeadline(time.Now().Add(time.Second))
-				var hello [3]byte
-				if _, err = io.ReadFull(c, hello[:]); err == nil && hello == [3]byte{5, 1, 0} {
-					c.Write([]byte{5, 0})
-					close(greeted)
-				}
-			}()
-		}
-		return sshForward(ctx, ctx, opts, addr, func(context.Context) error {
-			if tries != 2 {
-				return errors.New("accepted competing SOCKS listener")
-			}
-			return nil
-		})
-	})
-	if err != nil || tries != 2 {
-		t.Fatalf("SSH port collision: %d attempts, %v", tries, err)
-	}
 }
 
-func TestSSHPortRetryLimit(t *testing.T) {
-	for _, tc := range []struct {
-		err  error
-		want int
-	}{
-		{errSSHPortBusy, 3}, {sshFailure("Permission denied"), 1}, {sshFailure("Host key verification failed"), 1}, {context.Canceled, 1},
-	} {
-		n := 0
-		err := retrySSHPort(t.Context(), func(string) error { n++; return tc.err })
-		if !errors.Is(err, tc.err) || n != tc.want {
-			t.Fatalf("%v: got %d attempts, %v", tc.err, n, err)
-		}
+func TestSSHExamples(t *testing.T) {
+	cfg, err := loadConfig("../../configs/ssh.example.yaml")
+	if err != nil || cfg.Protocol != "ssh" || !cfg.sshRules.allowed("db.example", 3306) {
+		t.Fatal(err)
 	}
-}
-
-func TestSSHForwardSignals(t *testing.T) {
-	addr := "127.0.0.1:32123"
-	if sshPortConflict("bind [127.0.0.1]:32124: Address already in use", addr) || sshPortConflict("bind [127.0.0.1]:32123: Permission denied", addr) {
-		t.Fatal("unrelated bind error")
-	}
-	if !sshPortConflict("bind [127.0.0.1]:32123: Only one usage of each socket address is normally permitted.", addr) {
-		t.Fatal("Windows port conflict")
-	}
-	log := newSSHLog(addr)
-	log.Write([]byte("debug1: Connection to port 32124 forwarding to socks port 0 requested.\ndebug1: Connection to port 321"))
-	select {
-	case <-log.accepted:
-		t.Fatal("wrong port")
-	default:
-	}
-	log.Write([]byte("23 forwarding to socks port 0 requested.\r\n"))
-	select {
-	case <-log.accepted:
-	default:
-		t.Fatal("missed split event")
+	t.Setenv("UPSTREAM_SECRET", "separate-secret")
+	cfg, err = loadConfig(writeConfig(t, minimalConfig+`connection:
+  transport: ssh
+  ssh:
+    host: bastion
+    port: 2222
+    username: deploy
+    password: {env: UPSTREAM_SECRET}
+`))
+	if err != nil || cfg.SSH.Port != "2222" || cfg.SSH.Password != "separate-secret" || cfg.Password != "secret#test" || cfg.SSH.Username == cfg.Username {
+		t.Fatal("separate SSH credentials", err)
 	}
 }

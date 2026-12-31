@@ -154,7 +154,7 @@ func (c *controller) overviewPane(cx *core.Scope, summaries map[string]profileSu
 					return core.Style{Background: colors.Surface(), BorderColor: colors.Border(), Shadows: cardShadow(cx)}
 				},
 			}
-			for _, path := range c.paths {
+			for _, path := range c.orderedPaths.Get() {
 				s := c.sessions[path]
 				summary := summaries[path]
 				if s == nil {
@@ -365,6 +365,9 @@ func summarizeProfile(f client.ProfileFile) profileSummary {
 	var host string
 	if u, err := url.Parse(f.VPN.Server); err == nil {
 		host = u.Host
+	}
+	if f.VPN.Protocol == "ssh" {
+		host = f.VPN.Server
 	}
 	p := profileSummary{
 		protocol: protocolName(f.VPN.Protocol),

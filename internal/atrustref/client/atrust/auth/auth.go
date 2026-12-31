@@ -12,9 +12,9 @@ import (
 	mathrand "math/rand"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptrace"
 	"net/url"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -28,14 +28,14 @@ import (
 )
 
 const (
-	UserAgent    = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) aTrustTray/2.4.10.50 Chrome/83.0.4103.94 Electron/9.0.2 Safari/537.36 aTrustTray-Linux-Plat-Ubuntu-x64 SPCClientType"
+	UserAgent    = "UnEasyConnect (" + runtime.GOOS + "; " + runtime.GOARCH + ") SPCClientType"
 	maxAttempts  = 5
 	maxAuthSteps = 8
 )
 
 var sharedParams = url.Values{
 	"clientType": {"SDPClient"},
-	"platform":   {"Linux"},
+	"platform":   {clientPlatform},
 	"lang":       {"en-US"},
 }
 
@@ -65,7 +65,6 @@ type Cookie struct {
 type ClientAuthData struct {
 	Cookies           []Cookie        `json:"cookies"`
 	DeviceID          string          `json:"device_id"`
-	MACAddresses      []string        `json:"mac_addresses,omitempty"`
 	ServerVersionInfo json.RawMessage `json:"server_version_info,omitempty"`
 }
 
@@ -104,12 +103,14 @@ type Session struct {
 	reusedLogin     bool
 	spaEnabled      bool
 	activation      *spaActivation
-	spaPins         protocol.Fingerprints
+	gatewayPins     protocol.Fingerprints
 	ctx             context.Context
 	client          *http.Client
+	jar             *gatewayCookieJar
+	cookieTrace     cookieTrace
 	gatewayLocal    atomic.Pointer[net.TCPAddr]
 	deviceID        string
-	macAddresses    []string
+	loginEnvReady   bool // Current authConfig has a verified peer and signing context.
 	signKey         []byte
 	tunnelKey       string // Verified login context, never serialized.
 	username        string
@@ -127,7 +128,6 @@ type Session struct {
 	baseURL  string
 
 	rid            string
-	env            string
 	csrfToken      string
 	pubKey         string
 	pubKeyExp      string
@@ -159,17 +159,48 @@ func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Wr
 	if len(dialContext) > 0 && dialContext[0] != nil {
 		tr.DialContext = dialContext[0]
 	}
-	jar, _ := cookiejar.New(nil)
+	jar := newGatewayCookieJar(server)
 	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second}
 
 	return &Session{
 		ctx:      ctx,
 		client:   httpClient,
+		jar:      jar,
 		baseHost: server,
 		baseURL:  "https://" + server,
 		rid:      base64.StdEncoding.EncodeToString([]byte(server)),
 		response: make(map[string]json.RawMessage),
 	}
+}
+
+// SetDeviceID configures the device identifier ahead of pre-login discovery
+// requests such as GetAuthInfoList so antiMITMRequest can include mobileId.
+func (s *Session) SetDeviceID(deviceID string) {
+	s.deviceID = deviceID
+}
+
+// SetStoredCookies installs scoped cookies once the login domain is known.
+func (s *Session) SetStoredCookies(cookies []StoredCookie) {
+	if s.jar != nil {
+		s.jar.Load(cookies)
+	}
+}
+
+// UnrevokedCookies preserves only original values on authentication failure.
+func (s *Session) UnrevokedCookies(original []StoredCookie) []StoredCookie {
+	if s.jar == nil || len(original) == 0 {
+		return original
+	}
+	return s.jar.unrevoked(original)
+}
+
+// StoredCookies returns non-session-auth gateway cookies tracked for this
+// session. When persistentOnly is true, session-only cookies are omitted.
+func (s *Session) StoredCookies(persistentOnly bool) []StoredCookie {
+	if s.jar == nil {
+		return nil
+	}
+	return s.jar.Export(persistentOnly)
 }
 
 func (s *Session) request(req *http.Request) (*http.Response, error) {
@@ -194,6 +225,7 @@ func (s *Session) requestWithClient(client *http.Client, req *http.Request) (*ht
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { peer.Store(atrustspa.State(info.Conn)) }})
 	}
 	resp, err := diag.Do(s.ctx, client, req.WithContext(ctx))
+	s.traceCookies(resp)
 	if resp != nil && resp.TLS == nil {
 		resp.TLS = peer.Load()
 	}
@@ -243,7 +275,6 @@ type LoginOptions struct {
 	PasswordChange   *PasswordChange
 	Certificate      *tls.Certificate
 	DeviceID         string
-	MACAddresses     []string
 	Cookies          []Cookie
 	TOTPSecret       string
 	TOTPProvider     func(context.Context) (string, error)
@@ -476,7 +507,6 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	}
 
 	s.deviceID = opts.DeviceID
-	s.macAddresses = opts.MACAddresses
 	s.totpSecret = opts.TOTPSecret
 	s.totpProvider = opts.TOTPProvider
 	s.captchaType = opts.CaptchaType
@@ -497,7 +527,6 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	if s.challengeHandler == nil {
 		s.challengeHandler = authchallenge.NewCLIHandler(authchallenge.CLIOptions{})
 	}
-	s.env = base64.StdEncoding.EncodeToString([]byte(`{"deviceId":"` + opts.DeviceID + `"}`))
 
 	s.reusedLogin = false
 	isLogin, authInfoList, err := s.authConfig(false, true)
@@ -619,15 +648,15 @@ func sessionCookies(s *Session) (string, []Cookie) {
 }
 
 // ConfigureTLS installs the caller certificate policy before authentication.
-func (s *Session) ConfigureTLS(config *tls.Config) {
+func (s *Session) ConfigureTLS(config *tls.Config, pins protocol.Fingerprints) {
+	s.gatewayPins = maps.Clone(pins)
 	if config != nil {
 		s.client.Transport.(*http.Transport).TLSClientConfig = config.Clone()
 	}
 	s.client.CheckRedirect = func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }
 }
-func (s *Session) EnableSPA(host string, pins protocol.Fingerprints) {
+func (s *Session) EnableSPA(host string) {
 	s.spaEnabled = true
-	s.spaPins = maps.Clone(pins)
 	atrustspa.ConfigureHTTP(s.client.Transport.(*http.Transport), host)
 }
 func (s *Session) Close() { s.client.CloseIdleConnections() }

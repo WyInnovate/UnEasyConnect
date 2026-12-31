@@ -9,21 +9,12 @@
       content="支持直连、SOCKS5 代理和 SSH 隧道的开源 VPN 客户端，可同时连接多个 VPN，适用于 macOS、Windows 和 Linux。"
     />
     <link rel="icon" href="logo.svg" />
-    <link rel="stylesheet" href="style.css?v=b2ae114214" />
+    <link rel="stylesheet" href="style.css?v=117ccf9ef3" />
   </head>
   <body>
     <header>
       <div class="wrap bar">
         <a class="brand" href="#"><img src="logo.svg" width="38" alt="" />UnEasyConnect</a>
-        <nav>
-          <a href="#ways">连接方式</a>
-          <a href="#flow">桌面版</a>
-          <a href="#cli">命令行版</a>
-          <a href="#multi">多 VPN 连接</a>
-          <a href="#resources">内网资源</a>
-          <a href="#otp">OTP 自由</a>
-          <a href="https://github.com/NemoAlex/UnEasyConnect/blob/main/CONFIGURATION.md">配置说明 ↗</a>
-        </nav>
         <div class="community">
           <a class="discord" href="https://discord.gg/bsmKzbW8V5" aria-label="加入 UnEasyConnect Discord 服务器" title="加入 Discord">
             <svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -48,7 +39,7 @@
           <div>
             <div class="tag"><i></i>开源 · 跨平台 VPN 客户端</div>
             <h1>更好的<span class="keycap">国产VPN</span>客户端</h1>
-            <p>支持 EasyConnect、aTrust 和天融信 TopSAP 协议。<br />桌面版和命令行版均支持同时连接多个 VPN。</p>
+            <p>支持 EasyConnect、aTrust、天融信 TopSAP 和 SSH 隧道。<br />桌面版和命令行版均支持同时连接多个 VPN。</p>
             <div class="actions">
               <a
                 id="open-download"
@@ -109,7 +100,7 @@
               </g>
             </svg>
             <h3>SSH 隧道</h3>
-            <p>填写本机 SSH 别名，通过跳板机连接 VPN 服务器。支持 SSH 配置中的多级跳转。</p>
+            <p>内置 SSH 可直接分流 TCP，也可通过跳板机连接 VPN 服务器。支持密码、私钥、别名和多级跳转。</p>
           </article>
         </div>
       </section>
@@ -158,7 +149,7 @@
           <div class="settings"></div>
         </div>
       </section>
-      <script src="flow.js?v=c2b0a9a417"></script>
+      <script src="flow.js?v=3ed0830b1c"></script>
       <section class="wrap split" id="cli">
         <div>
           <h2>命令行版</h2>
@@ -188,7 +179,7 @@
         <div>
           <h2>多个 VPN，自动分流</h2>
           <p>办公网、实验室和测试环境可以同时在线。每条连接独立登录，保留各自的访问权限和 DNS。断开一条，其他连接照常使用。</p>
-          <p>系统TUN 让多个连接共用一张虚拟网卡。使用账号密码登录 EasyConnect 或 aTrust 时，也可选择「SOCKS5共享端口」。</p>
+          <p>系统TUN 让多个连接共用一张虚拟网卡。SSH 隧道和使用账号密码登录的 EasyConnect、aTrust 也可选择「SOCKS5共享端口」。</p>
           <p>两种模式都能根据访问目标自动选择 VPN。遇到冲突时，可在「本机接入 → 网络设置」中按 IP、网段、域名或 TCP 端口指定连接。</p>
           <a href="https://github.com/NemoAlex/UnEasyConnect/blob/main/CONFIGURATION.md#网络设置与冲突规则">查看分流与冲突规则 →</a>
         </div>
