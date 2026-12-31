@@ -1,6 +1,6 @@
 # 本地打包用 PKGBUILD，仅重打包上游 Linux 桌面版预编译二进制，不提交 AUR。
 pkgname=uneasyconnect-desktop-bin
-pkgver=0.9.2
+pkgver=0.9.3
 pkgrel=1
 pkgdesc='UnEasyConnect 桌面版（上游预编译二进制，支持 TUN 与 SOCKS5）'
 arch=('x86_64')
@@ -21,7 +21,7 @@ source=(
   'LICENSE'
 )
 sha256sums=(
-  '57620e84fab8454e35be5d6372e4e0fa83a079ff1be7605d74e1e73ab8f26920'
+  '75a2878d09a848ef12e782f8e2d7818c37d7aefc2e2408e21560cd864c3768a4'
   'cbdc62c09185a386bb25718cdcf975a4fbe3c545e086cb4a72035908153aa45a'
   'c57fffbef876b849c6176c93a0ba28970a61ea004b5060ec3ed9af3c15a5dbca'
   '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef'
